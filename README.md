@@ -1,0 +1,126 @@
+# Mayfly
+
+Throwaway app instances on Kubernetes, created by agents over MCP and by
+people through a web portal. Each instance gets its own namespace, a fresh
+database, a public https URL and an expiry time. A reaper deletes it, its
+DNS record included, when the time runs out.
+
+CARE ([ohcnetwork/care](https://github.com/ohcnetwork/care) +
+[care_fe](https://github.com/ohcnetwork/care_fe)) is the first template. The
+engine knows nothing about CARE: a template is a kustomize base plus optional
+components, profiles and a small `template.yaml`.
+
+It runs on the `avocado` k3s cluster. The platform wiring (namespace, RBAC,
+admission fence, secrets, tunnel) lives in
+[systems.nix](https://github.com/rithviknishad/systems.nix) under
+`k8s/mayfly/`, documented in `docs/mayfly.md` there.
+
+| | |
+|---|---|
+| Portal | https://mayfly.rithviknishad.dev (GitHub sign-in, allowlist) |
+| MCP | https://mayfly.rithviknishad.dev/mcp (bearer token) |
+| REST | https://mayfly.rithviknishad.dev/v1 (bearer token) |
+| Instances | `https://mf-<template>-<name>-<rand>.rithviknishad.dev` |
+
+## Use it
+
+**Agents (Claude Code).** Create a token on the portal's Tokens page, then
+either install the plugin (MCP server + skill):
+
+```sh
+export MAYFLY_TOKEN=mft_...
+claude plugin marketplace add rithviknishad/mayfly
+claude plugin install mayfly@mayfly
+```
+
+or add just the server:
+
+```sh
+claude mcp add --transport http mayfly https://mayfly.rithviknishad.dev/mcp \
+  --header "Authorization: Bearer $MAYFLY_TOKEN"
+```
+
+The skill (`plugin/skills/mayfly/SKILL.md`) tells agents the loop: reuse by
+owner, create, wait, `reset_database` between test runs, destroy when done.
+
+**People.** Sign in at https://mayfly.rithviknishad.dev with a GitHub login
+on the allowlist. Everyone on the list shares one Mayfly and sees every
+instance.
+
+**Scripts and CI.**
+
+```sh
+uv tool install git+https://github.com/rithviknishad/mayfly
+mayfly create care --name login-flow --profile playwright-backend --ttl 1h --wait
+mayfly reset mf-care-login-flow-k3x9
+mayfly destroy mf-care-login-flow-k3x9
+```
+
+## How it works
+
+```
+agents ─┐                    ┌─ ns mf-care-login-flow-k3x9  (expires 18:00Z)
+people ─┼─ mayfly server ────┤    postgres (emptyDir), redis, api, celery, fe, Ingress
+CLI/CI ─┘  /mcp /v1 /        └─ ns mf-care-demo-p2qd ...
+            │
+            ├─ Cloudflare DNS: one proxied CNAME per host -> the tunnel
+            └─ reaper CronJob (every 5 min): DNS record, then namespace
+```
+
+- **State lives on the namespace** (labels, annotations, and a `mayfly-spec`
+  ConfigMap with the request and rendered overlay). The server keeps no
+  database and can restart at any time.
+- **Provisioning is a pipeline** of Jobs and waits declared by the template
+  (CARE: migrate, fixtures, snapshot, app up), advanced by a level-triggered
+  loop in the server.
+- **Layers**, lowest first: template base, components, profile env, caller
+  env, caller patches. Template variables (`{{host}}`, `{{origin}}`, `{{id}}`)
+  are filled after `kustomize build`.
+- **Policy pass** on every rendered object: only workload kinds, image
+  allowlist, no host access, `automountServiceAccountToken: false`, low
+  priority class. Mayfly adds a ResourceQuota, LimitRange and a default-deny
+  NetworkPolicy around every instance.
+- **Fresh databases**: after seeding, CARE's DB is copied to a template
+  database; `reset_database` recreates it from that copy in seconds.
+
+### Safety
+
+- The ServiceAccount can only manage `mf-*` namespaces carrying the managed
+  label, enforced by a ValidatingAdmissionPolicy in systems.nix, and can't
+  read Secrets outside its own namespace.
+- The Cloudflare token can edit the whole zone, so the DNS code only creates
+  or deletes `mf-*` names that carry a `mayfly:<namespace>` comment, and
+  re-reads a record before deleting it.
+- Personal tokens are stored as SHA-256 hashes, one Secret each, revoked by
+  deleting it.
+
+## Templates
+
+```
+templates/<name>/
+  template.yaml        hosts, image slots, components, env groups, secrets,
+                       pipeline, actions, logins, urls
+  base/                kustomize base; Jobs labelled
+                       mayfly.rithviknishad.dev/step or .../action run later
+  components/<c>/      kustomize Components a caller can switch on
+  profiles/<p>.yaml    components + params + env presets
+```
+
+`templates/hello` is the minimal example (one whoami container). Add a
+directory, push, and the new image serves it.
+
+## Develop
+
+```sh
+uv sync
+uv run pytest            # needs kustomize on PATH
+MAYFLY_ENV=dev MAYFLY_DEV_LOGIN=$USER MAYFLY_PUBLIC_URL=http://localhost:8000 \
+  KUBECONFIG=~/.kube/some-test-cluster uv run mayfly-server
+```
+
+Integration testing used a kind cluster with `k8s/mayfly` from systems.nix
+applied, `dns.provider: none` and the image loaded with `kind load`.
+
+CI runs the tests and pushes `ghcr.io/rithviknishad/mayfly:latest` on every
+push to main. `.github/workflows/care-fe-image.yml` builds the care_fe images
+the CARE template uses (daily for `develop`, or on demand for any ref).

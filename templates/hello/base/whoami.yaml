@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: whoami }
+  template:
+    metadata:
+      labels: { app: whoami }
+    spec:
+      containers:
+        - name: whoami
+          image: whoami
+          envFrom:
+            - configMapRef: { name: hello-env }
+          ports: [{ containerPort: 80 }]
+          readinessProbe:
+            httpGet: { path: /health, port: 80 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 5m, memory: 8Mi }
+            limits: { memory: 32Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami
+spec:
+  selector: { app: whoami }
+  ports: [{ port: 80 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hello
+spec:
+  rules:
+    - host: "{{host}}"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: whoami, port: { number: 80 } }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: touch
+  labels: { mayfly.rithviknishad.dev/action: touch }
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: touch
+          image: busybox:1.37
+          command: [sh, -c, "echo touched"]
+          resources:
+            requests: { cpu: 5m, memory: 8Mi }
+            limits: { memory: 16Mi }

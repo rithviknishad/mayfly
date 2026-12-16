@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mayfly": {
+      "type": "http",
+      "url": "https://mayfly.rithviknishad.dev/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MAYFLY_TOKEN}"
+      }
+    }
+  }
+}

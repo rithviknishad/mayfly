@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Tokens{% endblock %}
+{% block main %}
+<div class="titlebar">
+  <div>
+    <h1 class="h">Tokens</h1>
+    <p class="sub">Tokens let agents and scripts use Mayfly's MCP server and API. Make one per machine so you can revoke each on its own.</p>
+  </div>
+</div>
+
+{% if error %}
+<div class="flash"><div class="msg error"><b>Couldn't create the token.</b> {{ error }}</div></div>
+{% endif %}
+
+{% if new_token %}
+<section class="card newtoken" aria-labelledby="newtoken-h">
+  <h2 id="newtoken-h">Copy the token for “{{ new_name }}” now</h2>
+  <p>It won't be shown again. Mayfly keeps only a hash of it.</p>
+  <div class="copyrow">
+    <button type="button" class="btn small" data-copy="#token-value">Copy token</button>
+  </div>
+  <pre class="code" id="token-value">{{ new_token }}</pre>
+  <h5>Add it to Claude Code</h5>
+  <div class="copyrow"><button type="button" class="btn small" data-copy="#token-claude">Copy command</button></div>
+  <pre class="code" id="token-claude">claude mcp add --transport http mayfly {{ public_url }}/mcp --header "Authorization: Bearer {{ new_token }}"</pre>
+  <h5>Or for the CLI and scripts</h5>
+  <pre class="code" id="token-env">export MAYFLY_URL={{ public_url }}
+export MAYFLY_TOKEN={{ new_token }}</pre>
+</section>
+{% endif %}
+
+<form class="card" method="post" action="/tokens">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="row2">
+    <label class="fld">
+      <span class="lbl">Name</span>
+      <input type="text" name="name" required maxlength="60" placeholder="avocado agents" autocomplete="off">
+      <span class="hint">Where it'll be used, e.g. the machine. Agents' actions show up as <code>token:&lt;name&gt;</code>.</span>
+    </label>
+  </div>
+  <div class="foot-row"><button type="submit" class="btn primary">Create token</button></div>
+</form>
+
+{% if items %}
+<div class="table-scroll">
+  <table>
+    <thead><tr><th>Name</th><th>Created by</th><th>Created</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+    <tbody>
+      {% for t in items %}
+      <tr>
+        <td>{{ t.name }}</td>
+        <td><code>{{ t.created_by }}</code></td>
+        <td class="mono">{{ t.created_at }}</td>
+        <td>
+          <details class="confirm">
+            <summary class="btn small danger">Revoke</summary>
+            <div class="pop" role="group" aria-label="Confirm revoking {{ t.name }}">
+              <p>Revoke <b>{{ t.name }}</b>? Anything using it gets 401 right away.</p>
+              <form class="actions" method="post" action="/tokens/{{ t.id }}/revoke">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button type="submit" class="btn small danger solid">Revoke now</button>
+              </form>
+            </div>
+          </details>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty"><b>No personal tokens yet</b><p>Create one above for each machine that runs agents.</p></div>
+{% endif %}
+{% endblock %}

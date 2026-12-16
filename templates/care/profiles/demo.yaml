@@ -1,0 +1,5 @@
+title: Demo
+description: >-
+  SPA + API with demo fixtures and production-like settings (DEBUG off, the
+  default login rate limit). For showing CARE to people.
+components: [fixtures]

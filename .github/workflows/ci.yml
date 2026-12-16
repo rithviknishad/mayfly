@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install kustomize
+        env:
+          KUSTOMIZE_VERSION: 5.8.1
+        run: |
+          base="https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}"
+          tgz="kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "$base/$tgz" && curl -fsSLO "$base/checksums.txt"
+          grep " $tgz\$" checksums.txt | sha256sum -c -
+          sudo tar -xzf "$tgz" -C /usr/local/bin kustomize
+      - run: uv sync --frozen
+      - run: uv run pytest -q
+
+  # The cluster pulls :latest with imagePullPolicy Always, so a push to main
+  # plus `just mayfly-restart` (systems.nix) is the whole upgrade.
+  image:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/rithviknishad/mayfly:latest
+            ghcr.io/rithviknishad/mayfly:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

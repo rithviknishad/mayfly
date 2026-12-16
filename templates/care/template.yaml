@@ -1,0 +1,113 @@
+# CARE (ohcnetwork/care + care_fe) as a throwaway, single-origin stack.
+#
+# Layout on one host:
+#   /api, /ping  -> care-backend (gunicorn :9000)
+#   /*           -> care-fe (nginx, care_fe build with runtime config)
+#
+# The settings follow care_fe's own Playwright CI backend
+# (.github/runner-files/docker-compose.ci.yaml), since that's what its tests
+# were written against. See profiles/ for the variants.
+name: care
+title: CARE
+description: >-
+  Open Healthcare Network's CARE: Django backend, Celery, Postgres, Redis and
+  the care_fe SPA on one origin. Fresh database per instance, demo fixtures
+  optional, database resets in seconds.
+default_profile: playwright
+hosts: [app]
+
+images:
+  backend:
+    title: Backend (ohcnetwork/care)
+    name: care-backend
+    default: ghcr.io/ohcnetwork/care:latest
+    # care publishes :latest from develop and nothing per commit. Other refs
+    # need the image builder (phase 4) or a full image reference.
+    refs:
+      develop: ghcr.io/ohcnetwork/care:latest
+  frontend:
+    title: Frontend (ohcnetwork/care_fe)
+    name: care-fe
+    default: ghcr.io/rithviknishad/mayfly-care-fe:develop
+    # Built by the mayfly repo's care-fe-image workflow: one image per care_fe
+    # ref, host-agnostic thanks to care_fe's runtime config.
+    refs:
+      develop: ghcr.io/rithviknishad/mayfly-care-fe:develop
+    pattern: "ghcr.io/rithviknishad/mayfly-care-fe:{ref}"
+    when: { not_component: backend-only }
+
+components:
+  fixtures:
+    title: Demo fixtures
+    description: >-
+      Runs care's load_fixtures after migrations: a facility, patients,
+      admin/admin and the care-* staff users (password Ohcn@123).
+  backend-only:
+    title: Backend only
+    description: >-
+      No SPA. Every path goes to the API, and CORS accepts localhost dev
+      servers, so a care_fe checkout (npm run preview / dev) can point
+      REACT_CARE_API_URL at this instance.
+
+env:
+  backend: care-backend-env
+  frontend: care-fe-env
+
+secrets:
+  - name: care-secret
+    generate:
+      POSTGRES_PASSWORD: { random: hex, length: 24 }
+      DJANGO_SECRET_KEY: { random: hex, length: 48 }
+      JWKS_BASE64: { jwks: rsa }
+    derive:
+      DATABASE_URL: "postgres://care:${POSTGRES_PASSWORD}@postgres:5432/care"
+
+pipeline:
+  - name: migrate
+    title: Migrations
+    job: migrate
+  - name: seed
+    title: Fixtures
+    state: seeding
+    job: seed
+  - name: snapshot
+    title: Snapshot for resets
+    state: seeding
+    job: snapshot
+    timeout: 5m
+  - name: serve
+    title: App up
+    wait: [care-backend, care-celery, care-fe]
+
+actions:
+  reset_database:
+    title: Reset database
+    description: >-
+      Restores the database to the snapshot taken after migrations and
+      fixtures, flushes Redis and restarts Celery. Takes seconds.
+    job: reset-database
+    restart: [care-celery]
+
+logins:
+  - { username: admin, password: admin, note: superuser, when: { component: fixtures } }
+  - { username: care-doctor, password: "Ohcn@123", note: doctor, when: { component: fixtures } }
+  - { username: care-nurse, password: "Ohcn@123", note: nurse, when: { component: fixtures } }
+  - { username: care-staff, password: "Ohcn@123", note: staff, when: { component: fixtures } }
+  - { username: care-admin, password: "Ohcn@123", note: administrator, when: { component: fixtures } }
+  - { username: care-fac-admin, password: "Ohcn@123", note: facility admin, when: { component: fixtures } }
+  - { username: care-volunteer, password: "Ohcn@123", note: volunteer, when: { component: fixtures } }
+
+urls:
+  - { name: App, path: /, when: { not_component: backend-only } }
+  - { name: API, path: /api/ }
+  - { name: Health, path: /ping/ }
+
+component_labels:
+  care-backend: api
+  care-celery: celery
+  care-fe: frontend
+  postgres: postgres
+  redis: redis
+  migrate: migrate job
+  seed: seed job
+  snapshot: snapshot job

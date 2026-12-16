@@ -1,0 +1,8 @@
+{
+  "name": "mayfly",
+  "version": "0.1.0",
+  "description": "Throwaway CARE instances with a fresh database and a public URL, through the Mayfly MCP server, plus a skill that tells agents how to use them.",
+  "author": { "name": "rithviknishad" },
+  "homepage": "https://github.com/rithviknishad/mayfly",
+  "license": "MIT"
+}

@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% from "_macros.html" import destroy_confirm %}
+{% block title %}{{ inst.name }}{% endblock %}
+{% block main %}
+<div class="titlebar">
+  <div>
+    <h1 class="h">{{ inst.name }}</h1>
+    <code class="host">{{ host(inst) }}</code>
+  </div>
+  <div class="actions">
+    {% if inst.app_url %}<a class="btn primary" href="{{ inst.app_url }}" target="_blank" rel="noopener">Open app ↗</a>{% endif %}
+    <form class="actions" hx-post="/i/{{ inst.id }}/extend" hx-target="#flash" hx-disabled-elt="find button">
+      <label class="visually-hidden" for="extend-ttl">Extend by</label>
+      <select id="extend-ttl" name="ttl" class="mono">
+        {% for t in ttl_choices %}<option value="{{ t }}">+{{ t }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="btn">Extend</button>
+    </form>
+    {% if has_action(inst, "reset_database") %}
+    <button type="button" class="btn" hx-post="/i/{{ inst.id }}/reset" hx-target="#flash" hx-disabled-elt="this" title="Restore the database to its just-provisioned state"><span class="idle">Reset DB</span><span class="busy">Resetting…</span></button>
+    {% endif %}
+    {{ destroy_confirm(inst, small=False, from_detail=True) }}
+  </div>
+</div>
+
+<div hx-ext="sse" sse-connect="/events">
+{% include "_live.html" %}
+</div>
+
+<section class="card logs" id="logs" aria-label="Logs">
+  <div class="titlebar">
+    <h5>Logs</h5>
+    {% if inst.components %}
+    <div class="tabs" aria-label="Component">
+      {% for c in inst.components %}
+      <button type="button" data-logtab aria-pressed="{{ 'true' if c.name == log_component else 'false' }}"
+        hx-get="/i/{{ inst.id }}/logs?component={{ c.name|urlencode }}" hx-target="#logpre" hx-swap="outerHTML">{{ c.label }}</button>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% if log_component %}
+  <pre id="logpre" tabindex="0" hx-get="/i/{{ inst.id }}/logs?component={{ log_component|urlencode }}" hx-trigger="load" hx-swap="outerHTML">Loading logs…</pre>
+  {% else %}
+  <pre id="logpre" tabindex="0">No components yet.</pre>
+  {% endif %}
+</section>
+
+{% if spec_yaml %}
+<details class="card spec">
+  <summary>Request</summary>
+  <div class="copyrow"><button type="button" class="btn small" data-copy="#spec-yaml">Copy</button></div>
+  <pre class="code" id="spec-yaml">{{ spec_yaml }}</pre>
+</details>
+{% endif %}
+{% endblock %}

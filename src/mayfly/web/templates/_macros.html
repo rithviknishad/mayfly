@@ -1,0 +1,20 @@
+{% macro ttl(i) -%}
+<span class="ttl{% if i.ttl_left_seconds <= 0 %} gone{% elif i.ttl_left_seconds < 900 or i.ttl_left_seconds / i.lifetime_seconds < 0.2 %} low{% endif %}" data-expires="{{ i.expires_at|iso }}" data-lifetime="{{ i.lifetime_seconds }}" title="Expires {{ i.expires_at|clock }} UTC">
+  <span class="ttlbar" aria-hidden="true"><span style="width: {{ pct(i) }}%"></span></span>
+  <span class="ttl-text">{% if i.ttl_left_seconds > 0 %}{{ i.ttl_left_seconds|dur }} left{% else %}expired{% endif %}</span>
+</span>
+{%- endmacro %}
+
+{% macro destroy_confirm(i, small=True, from_detail=False) -%}
+<details class="confirm">
+  <summary class="btn {{ 'small ' if small }}danger">Destroy</summary>
+  <div class="pop" role="group" aria-label="Confirm destroying {{ i.name }}">
+    <p>Delete <b>{{ i.name }}</b>, its database and its URL now? This can't be undone.</p>
+    <div class="actions">
+      <button type="button" class="btn small danger solid" hx-post="/i/{{ i.id }}/destroy" hx-target="#flash"{% if from_detail %} hx-vals='{"from": "detail"}'{% endif %} hx-disabled-elt="this">
+        <span class="idle">Destroy now</span><span class="busy">Destroying…</span>
+      </button>
+    </div>
+  </div>
+</details>
+{%- endmacro %}

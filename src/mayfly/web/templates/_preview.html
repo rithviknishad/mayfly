@@ -1,0 +1,36 @@
+<h5>Host</h5>
+{% if host_parts %}
+<div class="hostbox">{{ host_parts[0] }}<i>····</i>{{ host_parts[1] }}</div>
+<span class="hint">The four dotted characters are random, set on create.</span>
+{% else %}
+<div class="hostbox"><i>Type a name to see the host</i></div>
+{% endif %}
+
+{% if error %}
+<div class="flash"><div class="msg error">{{ error }}</div></div>
+{% endif %}
+
+<h5>Same request from an agent or a script</h5>
+<div class="tabs" role="tablist" aria-label="Request format">
+  <button type="button" role="tab" id="pv-tab-cli" data-panel="pv-cli" data-remember="#pv-tab" data-value="cli" aria-selected="{{ 'true' if tab == 'cli' else 'false' }}"{% if tab != 'cli' %} tabindex="-1"{% endif %}>CLI</button>
+  <button type="button" role="tab" id="pv-tab-mcp" data-panel="pv-mcp" data-remember="#pv-tab" data-value="mcp" aria-selected="{{ 'true' if tab == 'mcp' else 'false' }}"{% if tab != 'mcp' %} tabindex="-1"{% endif %}>MCP</button>
+  <button type="button" role="tab" id="pv-tab-yaml" data-panel="pv-yaml" data-remember="#pv-tab" data-value="yaml" aria-selected="{{ 'true' if tab == 'yaml' else 'false' }}"{% if tab != 'yaml' %} tabindex="-1"{% endif %}>YAML</button>
+</div>
+<div id="pv-cli" role="tabpanel" aria-labelledby="pv-tab-cli"{% if tab != 'cli' %} hidden{% endif %}>
+  <pre class="code" id="pv-cli-text">{{ cli }}</pre>
+</div>
+<div id="pv-mcp" role="tabpanel" aria-labelledby="pv-tab-mcp"{% if tab != 'mcp' %} hidden{% endif %}>
+  <pre class="code" id="pv-mcp-text">{{ mcp }}</pre>
+</div>
+<div id="pv-yaml" role="tabpanel" aria-labelledby="pv-tab-yaml"{% if tab != 'yaml' %} hidden{% endif %}>
+  <pre class="code" id="pv-yaml-text">{{ yaml }}</pre>
+</div>
+<div class="copyrow">
+  <button type="button" class="btn small" data-copy-active="#preview">Copy</button>
+</div>
+
+<h5>Slots</h5>
+<div class="limits">
+  <span><span class="k">you</span>{{ mine }} of {{ per_owner }} instances</span>
+  <span><span class="k">cluster</span>{{ total }} of {{ cap }} instances</span>
+</div>

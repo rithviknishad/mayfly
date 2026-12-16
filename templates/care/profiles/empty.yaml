@@ -1,0 +1,5 @@
+title: Empty
+description: >-
+  SPA + API on a migrated database with no fixtures and no users. Create a
+  superuser with your own tooling, or use it to test first-run flows.
+components: []

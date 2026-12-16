@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}New instance{% endblock %}
+{% block main %}
+<div class="titlebar">
+  <div>
+    <h1 class="h">New instance</h1>
+    <p class="sub">It gets its own namespace, a fresh database and a public URL, and is deleted when its time runs out.</p>
+  </div>
+</div>
+{% if error %}
+<div class="flash"><div class="msg error"><b>Couldn't create it.</b> {{ error }}</div></div>
+{% endif %}
+<form id="create-form" method="post" action="/new" class="split">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="preview_tab" id="pv-tab" value="{{ values.get('preview_tab', 'cli') }}">
+  <div class="card">
+    <div class="row2">
+      <label class="fld">
+        <span class="lbl">Template</span>
+        <select name="template" id="template" hx-get="/new/fields" hx-include="#template" hx-target="#fields">
+          {% for t in templates_list %}
+          <option value="{{ t.name }}"{% if fields.tpl and t.name == fields.tpl.name %} selected{% endif %}>{{ t.title or t.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="fld">
+        <span class="lbl">Name</span>
+        <input type="text" name="name" class="mono" required maxlength="40" placeholder="login-flow" autocomplete="off" value="{{ values.get('name', '') }}">
+        <span class="hint">Short and lowercase. It becomes part of the URL.</span>
+      </label>
+    </div>
+    <div id="fields">{% include "_fields.html" %}</div>
+    <label class="fld">
+      <span class="lbl">Owner (optional)</span>
+      <input type="text" name="owner" class="mono" maxlength="120" placeholder="github:{{ login }}" autocomplete="off" value="{{ values.get('owner', '') }}">
+      <span class="hint">Who it's for, e.g. <code>care_fe@feat/login</code>. Defaults to you.</span>
+    </label>
+    <div class="foot-row">
+      <button type="submit" class="btn primary">Create instance</button>
+      <span>Opens the instance page, which shows progress until it's ready.</span>
+    </div>
+  </div>
+  <aside class="card sticky" id="preview" aria-label="Preview" aria-live="polite"
+    hx-post="/new/preview" hx-trigger="load, input changed delay:400ms from:#create-form, change from:#create-form, fields-changed from:body" hx-swap="innerHTML">
+    <h5>Host</h5>
+    <div class="hostbox"><i>Type a name to see the host</i></div>
+  </aside>
+</form>
+{% endblock %}

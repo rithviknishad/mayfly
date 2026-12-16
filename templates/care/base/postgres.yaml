@@ -1,0 +1,49 @@
+# Postgres on emptyDir: every instance starts empty and the data dies with
+# the namespace. No PVC means no node pinning. Durability is traded for speed
+# (fsync off), as in care_fe's Playwright CI: the database is disposable.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: postgres }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          args: [-c, fsync=off, -c, synchronous_commit=off, -c, full_page_writes=off]
+          env:
+            - name: POSTGRES_USER
+              value: care
+            - name: POSTGRES_DB
+              value: care
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: care-secret, key: POSTGRES_PASSWORD }
+          ports: [{ containerPort: 5432 }]
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, care]
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 768Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432 }]

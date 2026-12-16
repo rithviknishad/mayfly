@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Instances{% endblock %}
+{% block main %}
+<div class="titlebar">
+  <div>
+    <h1 class="h">Instances</h1>
+  </div>
+  <div class="actions">
+    <nav class="seg" aria-label="Show">
+      <a href="/instances?show=all" aria-current="{{ 'true' if show == 'all' else 'false' }}">All</a>
+      <a href="/instances?show=mine" aria-current="{{ 'true' if show == 'mine' else 'false' }}">Mine</a>
+      <a href="/instances?show=agents" aria-current="{{ 'true' if show == 'agents' else 'false' }}">Agents</a>
+    </nav>
+    <a class="btn primary" href="/new">New instance</a>
+  </div>
+</div>
+<div hx-ext="sse" sse-connect="/events">
+{% include "_rows.html" %}
+</div>
+{% endblock %}

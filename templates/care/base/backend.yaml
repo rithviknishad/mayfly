@@ -1,0 +1,85 @@
+# care backend: API (gunicorn) and one Celery worker with beat embedded.
+#
+# Both run their processes directly, like care_fe's Playwright CI, instead of
+# care's start.sh: start.sh runs collectstatic on every start (~100s at one
+# CPU, see systems.nix docs/care.md), which only the Django admin's styling
+# needs. Migrations are the `migrate` pipeline Job, not beat's job.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: care-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: care-backend }
+  template:
+    metadata:
+      labels: { app: care-backend }
+    spec:
+      containers:
+        - name: api
+          image: care-backend
+          command:
+            - gunicorn
+            - config.wsgi:application
+            - --bind=0.0.0.0:9000
+            - --workers=2
+            - --threads=4
+            - --timeout=120
+            - --access-logfile=-
+          envFrom:
+            - configMapRef: { name: care-backend-env }
+            - secretRef: { name: care-secret }
+          ports: [{ containerPort: 9000 }]
+          startupProbe:
+            httpGet: { path: /ping/, port: 9000 }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /ping/, port: 9000 }
+            periodSeconds: 5
+            timeoutSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { memory: 1536Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: care-backend
+spec:
+  selector: { app: care-backend }
+  ports: [{ port: 9000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: care-celery
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: care-celery }
+  template:
+    metadata:
+      labels: { app: care-celery }
+    spec:
+      containers:
+        - name: celery
+          image: care-backend
+          # Beat reads its schedule from the database, so wait until the
+          # migrate Job is done instead of crash-looping into a long backoff.
+          command:
+            - bash
+            - -c
+            - |
+              until python manage.py migrate --check >/dev/null 2>&1; do
+                echo "waiting for migrations"; sleep 5
+              done
+              exec celery --app=config.celery_app worker --beat --loglevel=INFO --concurrency=1
+          envFrom:
+            - configMapRef: { name: care-backend-env }
+            - secretRef: { name: care-secret }
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { memory: 1Gi }

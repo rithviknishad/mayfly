@@ -1,0 +1,42 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - postgres.yaml
+  - redis.yaml
+  - backend.yaml
+  - frontend.yaml
+  - ingress.yaml
+  - jobs.yaml
+
+# Generators (not plain ConfigMaps) so profiles and callers can merge into
+# them. The hash suffix also rolls every Deployment when env changes.
+configMapGenerator:
+  - name: care-backend-env
+    literals:
+      - DJANGO_SETTINGS_MODULE=config.settings.deployment
+      # TLS ends at Cloudflare; the hop to the pod is plain http.
+      - DJANGO_SECURE_SSL_REDIRECT=false
+      - 'DJANGO_ALLOWED_HOSTS=["*"]'
+      - 'CORS_ALLOWED_ORIGINS=["{{origin}}"]'
+      - 'CSRF_TRUSTED_ORIGINS=["{{origin}}"]'
+      - "CURRENT_DOMAIN={{origin}}"
+      - "BACKEND_DOMAIN={{origin}}"
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=care
+      - POSTGRES_DB=care
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      # reset_database drops every connection. Per-request connections
+      # (Django's default) recover on the next request; deployment.py
+      # defaults this to 60s of reuse, which would 500 after a reset.
+      - CONN_MAX_AGE=0
+      # Nothing leaves an instance: mail and SMS go to the logs.
+      - DJANGO_EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
+      - SMS_BACKEND=care.utils.sms.backend.console.ConsoleBackend
+      - DJANGO_ADMIN_URL=admin
+  - name: care-fe-env
+    literals:
+      # care_fe's runtime config (nginx/runtime-env.sh writes REACT_* into
+      # runtime-env.js on start), so one image serves every instance.
+      - "REACT_CARE_API_URL={{origin}}"

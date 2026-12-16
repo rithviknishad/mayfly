@@ -1,0 +1,786 @@
+"""The one implementation behind MCP, REST and the portal.
+
+State lives on the instance namespace (labels + annotations) and in the
+`mayfly-spec` ConfigMap inside it, so this process can restart at any time.
+Provisioning is level-triggered: `reconcile()` looks at each instance and
+moves it one step along its template's pipeline.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+from datetime import UTC, datetime, timedelta
+
+from lightkube import ApiError
+
+from . import (
+    ANN,
+    LABEL_MANAGED,
+    LABEL_NAME,
+    LABEL_OWNER,
+    LABEL_TEMPLATE,
+    durations,
+    fence,
+    hosts,
+    images,
+    secretgen,
+)
+from .config import Config
+from .dns import Provider
+from .errors import Conflict, InvalidSpec, LimitReached, MayflyError, NotFound
+from .kube import Kube, gather_limited
+from .models import (
+    Actor,
+    ComponentStatus,
+    CreateRequest,
+    Diagnosis,
+    Instance,
+    Link,
+    Login,
+    TimelineEntry,
+)
+from .render import Identity, Rendered, render
+from .templates import Catalog, Template
+
+log = logging.getLogger("mayfly")
+
+A_CREATED = f"{ANN}/created-at"
+A_EXPIRES = f"{ANN}/expires-at"
+A_OWNER = f"{ANN}/owner"
+A_CREATED_BY = f"{ANN}/created-by"
+A_PROFILE = f"{ANN}/profile"
+A_NAME = f"{ANN}/name"
+A_STATE = f"{ANN}/state"
+A_STEPS = f"{ANN}/steps"
+A_STEP_INDEX = f"{ANN}/step-index"
+A_STEP_STARTED = f"{ANN}/step-started-at"
+A_MESSAGE = f"{ANN}/message"
+A_HOSTS = f"{ANN}/hosts"
+A_DNS = f"{ANN}/dns-records"
+A_TIMELINE = f"{ANN}/timeline"
+A_COMPONENTS = f"{ANN}/components"
+A_IMAGES = f"{ANN}/images"
+
+SPEC_CM = "mayfly-spec"
+BAD_WAIT = {
+    "CrashLoopBackOff",
+    "ImagePullBackOff",
+    "ErrImagePull",
+    "InvalidImageName",
+    "CreateContainerConfigError",
+    "CreateContainerError",
+}
+
+
+def now() -> datetime:
+    return datetime.now(UTC).replace(microsecond=0)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def owner_hash(owner: str) -> str:
+    return hashlib.sha256(owner.encode()).hexdigest()[:16]
+
+
+def _j(value) -> str:
+    return json.dumps(value, separators=(",", ":"), default=str)
+
+
+class Mayfly:
+    def __init__(self, cfg: Config, kube: Kube, dns: Provider, catalog: Catalog, resolver: images.Resolver | None = None):
+        self.cfg = cfg
+        self.kube = kube
+        self.dns = dns
+        self.catalog = catalog
+        self.resolver = resolver or images.Resolver()
+        self.strategy = hosts.strategy(cfg.hosts)
+        self.wake = asyncio.Event()
+        self._create_lock = asyncio.Lock()
+
+    # --- reading ----------------------------------------------------------------
+
+    def _from_ns(self, ns) -> Instance:
+        a = ns.metadata.annotations or {}
+        labels = ns.metadata.labels or {}
+        steps = json.loads(a.get(A_STEPS) or "[]")
+        idx = int(a.get(A_STEP_INDEX) or 0)
+        state = a.get(A_STATE, "provisioning")
+        expires = parse_iso(a.get(A_EXPIRES)) or now()
+        if ns.status and ns.status.phase == "Terminating":
+            state = "destroying"
+        elif expires <= now() and state != "destroying":
+            state = "expired"
+        hosts_ = json.loads(a.get(A_HOSTS) or "{}")
+        comps = json.loads(a.get(A_COMPONENTS) or "[]")
+        tpl_name = labels.get(LABEL_TEMPLATE, "")
+        tpl = self.catalog.templates.get(tpl_name)
+        primary = next(iter(hosts_.values()), None)
+        origin = f"{self.cfg.hosts.scheme}://{primary}" if primary else None
+        urls, logins, step_title = [], [], None
+        if tpl:
+            cs = set(comps)
+            for u in tpl.urls:
+                if u.when and not u.when.holds(cs):
+                    continue
+                h = hosts_.get(u.host) if u.host else primary
+                if h:
+                    urls.append(Link(name=u.name, url=f"{self.cfg.hosts.scheme}://{h}{u.path}"))
+            for lg in tpl.logins:
+                if lg.when and not lg.when.holds(cs):
+                    continue
+                logins.append(Login(username=lg.username, password=lg.password, note=lg.note))
+            if idx < len(steps):
+                step_title = next((s.title for s in tpl.pipeline if s.name == steps[idx]), None)
+        timeline = [TimelineEntry(**t) for t in json.loads(a.get(A_TIMELINE) or "[]")]
+        return Instance(
+            id=ns.metadata.name,
+            namespace=ns.metadata.name,
+            template=tpl_name,
+            profile=a.get(A_PROFILE) or None,
+            name=a.get(A_NAME, labels.get(LABEL_NAME, "")),
+            owner=a.get(A_OWNER, ""),
+            created_by=a.get(A_CREATED_BY, ""),
+            created_at=parse_iso(a.get(A_CREATED)) or ns.metadata.creationTimestamp or now(),
+            expires_at=expires,
+            state=state,
+            step=steps[idx] if idx < len(steps) and state in ("provisioning", "seeding") else None,
+            step_title=step_title if state in ("provisioning", "seeding") else None,
+            step_index=min(idx + 1, len(steps)),
+            step_count=len(steps),
+            message=a.get(A_MESSAGE) or None,
+            hosts=hosts_,
+            app_url=origin,
+            urls=urls,
+            logins=logins,
+            components_enabled=comps,
+            portal_url=f"{self.cfg.public_url}/i/{ns.metadata.name}",
+            timeline=timeline,
+        )
+
+    async def list(self, owner: str | None = None, template: str | None = None) -> list[Instance]:
+        out = []
+        for ns in await self.kube.managed_namespaces():
+            inst = self._from_ns(ns)
+            if owner and inst.owner != owner:
+                continue
+            if template and inst.template != template:
+                continue
+            out.append(inst)
+        return sorted(out, key=lambda i: i.created_at, reverse=True)
+
+    async def _ns(self, ident: str):
+        ns = await self.kube.namespace(ident) if ident.startswith(self.cfg.hosts.prefix) else None
+        if ns is None:
+            raise NotFound(f"No instance {ident!r}.", hint="list_instances shows the live ones.")
+        return ns
+
+    async def get(self, ident: str, detail: bool = False) -> Instance:
+        ns = await self._ns(ident)
+        inst = self._from_ns(ns)
+        if detail:
+            inst.components = await self._components(inst)
+            cm = await self.kube.configmap(ident, SPEC_CM)
+            if cm and cm.data and "request.json" in cm.data:
+                inst.spec = json.loads(cm.data["request.json"])
+        return inst
+
+    async def _components(self, inst: Instance) -> list[ComponentStatus]:
+        tpl = self.catalog.templates.get(inst.template)
+        labels = tpl.component_labels if tpl else {}
+        if inst.state == "destroying":
+            return []
+        deps, jobs, pods = await asyncio.gather(
+            self.kube.deployments(inst.namespace), self.kube.jobs(inst.namespace), self.kube.pods(inst.namespace)
+        )
+        problems = _pod_problems(pods)
+        out = []
+        for d in sorted(deps, key=lambda d: d.metadata.name):
+            want = d.spec.replicas if d.spec.replicas is not None else 1
+            avail = (d.status.availableReplicas or 0) if d.status else 0
+            sel = (d.spec.selector.matchLabels or {}) if d.spec.selector else {}
+            prob = next((m for p, m in problems if _matches(p, sel)), None)
+            out.append(
+                ComponentStatus(
+                    name=d.metadata.name,
+                    label=labels.get(d.metadata.name, d.metadata.name),
+                    kind="Deployment",
+                    ready=avail >= want and want > 0,
+                    detail=f"{avail}/{want}",
+                    problem=prob,
+                )
+            )
+        for j in sorted(jobs, key=lambda j: j.metadata.creationTimestamp or now()):
+            st = j.status
+            if st and (st.succeeded or 0) > 0:
+                detail, ready = "completed", True
+            elif _job_failed(j):
+                detail, ready = "failed", False
+            else:
+                detail, ready = "running", False
+            prob = next((m for p, m in problems if (p.metadata.labels or {}).get("job-name") == j.metadata.name), None)
+            out.append(
+                ComponentStatus(
+                    name=j.metadata.name,
+                    label=labels.get(j.metadata.name, j.metadata.name),
+                    kind="Job",
+                    ready=ready,
+                    detail=detail,
+                    problem=prob,
+                )
+            )
+        return out
+
+    # --- creating ---------------------------------------------------------------
+
+    def _plan(self, req: CreateRequest, tpl: Template) -> tuple[list[str], dict, timedelta, dict]:
+        profile = tpl.profile(req.profile)
+        comps = list(profile.components)
+        for c, on in req.components.items():
+            if c not in tpl.components:
+                raise InvalidSpec(
+                    f"Template {tpl.name!r} has no component {c!r}.",
+                    hint="Components: " + ", ".join(sorted(tpl.components)),
+                )
+            if on and c not in comps:
+                comps.append(c)
+            if not on and c in comps:
+                comps.remove(c)
+        for c in comps:
+            clash = set(tpl.components[c].excludes) & set(comps)
+            if clash:
+                raise InvalidSpec(f"Component {c!r} can't be combined with {', '.join(sorted(clash))}.")
+        params = {k: p.default for k, p in tpl.params.items()}
+        params.update(profile.params)
+        for k, v in req.params.items():
+            if k not in tpl.params:
+                raise InvalidSpec(f"Template {tpl.name!r} has no parameter {k!r}.")
+            p = tpl.params[k]
+            if p.enum and v not in p.enum:
+                raise InvalidSpec(f"{k} must be one of {p.enum}.")
+            params[k] = v
+        lim = self.cfg.limits
+        ttl_text = req.ttl or profile.ttl or lim.default_ttl
+        try:
+            ttl = durations.parse(ttl_text)
+        except ValueError as e:
+            raise InvalidSpec(str(e))
+        if ttl > lim.td("max_ttl"):
+            raise InvalidSpec(f"TTL {ttl_text} is longer than the {lim.max_ttl} maximum.", hint="Ask for less and extend later.")
+        env: dict[str, dict[str, str]] = {}
+        for src in (profile.env, req.env):
+            for group, values in src.items():
+                env.setdefault(group, {}).update({k: str(v) for k, v in values.items()})
+        return comps, params, ttl, env
+
+    async def create(self, req: CreateRequest, actor: Actor) -> Instance:
+        tpl = self.catalog.get(req.template)
+        comps, params, ttl, env = self._plan(req, tpl)
+        owner = (req.owner or actor.id).strip()[:120]
+        name_slug = hosts.slugify(req.name)[:40].strip("-")
+        if not name_slug:
+            raise InvalidSpec("The name needs at least one letter or digit.")
+
+        async with self._create_lock:
+            live = [i for i in await self.list() if i.state not in ("expired", "destroying")]
+            for i in live:
+                if i.owner == owner and i.template == tpl.name and hosts.slugify(i.name) == name_slug:
+                    return i  # idempotent retry
+            if len(live) >= self.cfg.limits.max_instances:
+                raise LimitReached(
+                    f"All {self.cfg.limits.max_instances} instance slots are in use.",
+                    hint="Destroy one you no longer need (list_instances shows them), or wait for one to expire.",
+                )
+            mine = [i for i in live if i.owner == owner]
+            if len(mine) >= self.cfg.limits.max_per_owner:
+                raise LimitReached(
+                    f"{owner} already has {len(mine)} instances, the per-owner maximum.",
+                    hint="Reuse one (reset_database gives it a fresh DB) or destroy one: " + ", ".join(i.id for i in mine),
+                )
+
+            # Images: choose, check, pin. Slots whose condition fails are skipped.
+            pinned: dict[str, tuple[str, str]] = {}
+            shown: dict[str, str] = {}
+            for slot_name, slot in tpl.images.items():
+                if slot.when and not slot.when.holds(set(comps)):
+                    continue
+                ref = images.choose(slot_name, slot, req.images.get(slot_name))
+                images.check_allowed(ref, self.cfg.image_allowlist)
+                name, digest = await self.resolver.pin(ref)
+                pinned[slot_name] = (name, digest)
+                shown[slot_name] = f"{images.normalize(ref)}@{digest}"
+            for slot_name in req.images:
+                if slot_name not in tpl.images:
+                    raise InvalidSpec(f"Template {tpl.name!r} has no image slot {slot_name!r}.")
+
+            ident = hosts.make_id(self.cfg.hosts, tpl.name, name_slug)
+            fqdns = self.strategy.hosts(ident, tpl.hosts)
+            identity = Identity(id=ident, namespace=ident, hosts=fqdns, scheme=self.cfg.hosts.scheme)
+            rendered = await asyncio.to_thread(render, self.cfg, tpl, identity, comps, pinned, env, req.patches)
+            steps = [
+                s.name
+                for s in tpl.pipeline
+                if (s.job and s.name in rendered.steps) or (s.wait and _present(rendered, s.wait))
+            ]
+
+            created = now()
+            expires = created + ttl
+            state = _state_for(tpl, steps, 0) if steps else "ready"
+            timeline = [{"step": "created", "title": "Namespace and DNS", "at": iso(created)}]
+            labels = {
+                LABEL_MANAGED: "true",
+                LABEL_TEMPLATE: tpl.name,
+                LABEL_OWNER: owner_hash(owner),
+                LABEL_NAME: name_slug,
+                "pod-security.kubernetes.io/enforce": "baseline",
+            }
+            annotations = {
+                A_CREATED: iso(created),
+                A_EXPIRES: iso(expires),
+                A_OWNER: owner,
+                A_CREATED_BY: actor.id,
+                A_PROFILE: tpl.profile(req.profile).name or "",
+                A_NAME: req.name,
+                A_STATE: state,
+                A_STEPS: _j(steps),
+                A_STEP_INDEX: "0",
+                A_STEP_STARTED: iso(created),
+                A_HOSTS: _j(fqdns),
+                A_COMPONENTS: _j(comps),
+                A_IMAGES: _j(shown),
+                A_TIMELINE: _j(timeline),
+            }
+            # Claim first: from here on the reaper owns the namespace, even if
+            # a later step fails.
+            await self.kube.create_namespace(ident, labels, annotations)
+
+        try:
+            await self._retry_forbidden(self.kube.apply, fence.role_binding(self.cfg, ident))
+            records = {}
+            for fqdn in fqdns.values():
+                records[fqdn] = await self.dns.ensure(fqdn, ident)
+            await self.kube.annotate_namespace(ident, {A_DNS: _j(records)})
+            for obj in fence.objects(self.cfg, ident, ident):
+                await self._retry_forbidden(self.kube.apply, obj)
+            for spec in tpl.secrets:
+                await self.kube.create_if_missing(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {"name": spec.name, "namespace": ident, "labels": {LABEL_MANAGED: "true"}},
+                        "type": "Opaque",
+                        "stringData": secretgen.generate(spec),
+                    }
+                )
+            request_doc = req.model_dump(mode="json")
+            request_doc.update({"owner": owner, "components_resolved": comps, "params_resolved": params, "ttl": durations.canonical(ttl)})
+            await self.kube.apply(
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": SPEC_CM, "namespace": ident, "labels": {LABEL_MANAGED: "true"}},
+                    "data": {
+                        "request.json": json.dumps(request_doc, indent=2),
+                        "kustomization.yaml": rendered.kustomization,
+                        "rendered.yaml": rendered.to_yaml(),
+                    },
+                }
+            )
+            for obj in rendered.objects:
+                await self.kube.apply(obj)
+        except Exception as e:  # leave a failed instance behind to inspect
+            msg = e.message if isinstance(e, MayflyError) else f"{type(e).__name__}: {e}"
+            log.exception("create %s failed", ident)
+            await self._set(ident, state="failed", message=f"Create failed: {msg}")
+        self.wake.set()
+        return await self.get(ident)
+
+    async def _retry_forbidden(self, fn, *args):
+        # A fresh RoleBinding can take a moment to reach the authorizer cache.
+        for attempt in range(10):
+            try:
+                return await fn(*args)
+            except ApiError as e:
+                if e.status.code != 403 or attempt == 9:
+                    raise
+                await asyncio.sleep(0.5)
+
+    async def _set(self, ident: str, state: str | None = None, message: str | None = "", **extra) -> None:
+        ann: dict[str, str | None] = {}
+        if state:
+            ann[A_STATE] = state
+        if message != "":
+            ann[A_MESSAGE] = message
+        ann.update(extra)
+        await self.kube.annotate_namespace(ident, ann)
+
+    async def _timeline(self, ns, step: str, title: str) -> str:
+        tl = json.loads((ns.metadata.annotations or {}).get(A_TIMELINE) or "[]")
+        tl.append({"step": step, "title": title, "at": iso(now())})
+        return _j(tl[-30:])
+
+    # --- provisioning -----------------------------------------------------------
+
+    async def reconcile(self) -> None:
+        nss = await self.kube.managed_namespaces()
+        await gather_limited([self._reconcile_one(ns) for ns in nss])
+
+    async def _reconcile_one(self, ns) -> None:
+        ident = ns.metadata.name
+        try:
+            inst = self._from_ns(ns)
+            if inst.state not in ("provisioning", "seeding"):
+                return
+            a = ns.metadata.annotations or {}
+            steps = json.loads(a.get(A_STEPS) or "[]")
+            idx = int(a.get(A_STEP_INDEX) or 0)
+            tpl = self.catalog.templates.get(inst.template)
+            if idx >= len(steps):
+                await self._set(ident, state="ready", message=None, **{A_TIMELINE: await self._timeline(ns, "ready", "Ready")})
+                return
+            name = steps[idx]
+            step = next((s for s in tpl.pipeline if s.name == name), None) if tpl else None
+            if step is None:
+                await self._set(ident, state="failed", message=f"Template no longer defines step {name!r}.")
+                return
+            started = parse_iso(a.get(A_STEP_STARTED)) or now()
+            timeout = durations.parse(step.timeout or self.cfg.limits.step_timeout)
+            done, problem = await (self._job_step(ident, name) if step.job else self._wait_step(ident, step.wait, started))
+            if done:
+                nxt = idx + 1
+                extra = {
+                    A_STEP_INDEX: str(nxt),
+                    A_STEP_STARTED: iso(now()),
+                    A_TIMELINE: await self._timeline(ns, name, step.title or name),
+                }
+                if nxt >= len(steps):
+                    tl = json.loads(extra[A_TIMELINE])
+                    tl.append({"step": "ready", "title": "Ready", "at": iso(now())})
+                    extra[A_TIMELINE] = _j(tl)
+                    await self._set(ident, state="ready", message=None, **extra)
+                else:
+                    await self._set(ident, state=_state_for(tpl, steps, nxt), message=None, **extra)
+                self.wake.set()
+                return
+            if problem:
+                await self._set(ident, state="failed", message=f"{step.title or name}: {problem}")
+                return
+            if now() - started > timeout:
+                await self._set(
+                    ident, state="failed", message=f"{step.title or name} didn't finish within {durations.fmt(timeout)}."
+                )
+        except Exception:
+            log.exception("reconcile %s", ident)
+
+    async def _rendered(self, ident: str) -> Rendered:
+        cm = await self.kube.configmap(ident, SPEC_CM)
+        if not cm or not cm.data:
+            raise NotFound(f"{ident} has no stored spec.")
+        return Rendered.from_yaml(cm.data.get("rendered.yaml", ""), cm.data.get("kustomization.yaml", ""))
+
+    async def _job_step(self, ident: str, step: str) -> tuple[bool, str | None]:
+        rendered = await self._rendered(ident)
+        manifest = rendered.steps.get(step)
+        if manifest is None:
+            return True, None
+        name = manifest["metadata"]["name"]
+        job = await self.kube.job(ident, name)
+        if job is None:
+            await self.kube.apply(manifest)
+            return False, None
+        if job.status and (job.status.succeeded or 0) > 0:
+            return True, None
+        if _job_failed(job):
+            pods = await self.kube.pods(ident, labels={"job-name": name})
+            tail = ""
+            if pods:
+                try:
+                    tail = (await self.kube.logs(ident, pods[-1].metadata.name, tail=5)).strip().splitlines()[-1]
+                except Exception:
+                    pass
+            return False, f"Job {name} failed." + (f" Last log line: {tail}" if tail else "")
+        pods = await self.kube.pods(ident, labels={"job-name": name})
+        for p, msg in _pod_problems(pods):
+            if "ImagePull" in msg or "InvalidImageName" in msg or "CreateContainerConfigError" in msg:
+                return False, msg
+        return False, None
+
+    async def _wait_step(self, ident: str, names: list[str], started: datetime) -> tuple[bool, str | None]:
+        deps = {d.metadata.name: d for d in await self.kube.deployments(ident)}
+        pending = []
+        for n in names:
+            d = deps.get(n)
+            if d is None:
+                continue
+            want = d.spec.replicas if d.spec.replicas is not None else 1
+            st = d.status
+            ok = st and (st.availableReplicas or 0) >= want and (st.updatedReplicas or 0) >= want
+            if not ok:
+                pending.append(d)
+        if not pending:
+            return True, None
+        if now() - started > timedelta(minutes=3):
+            pods = await self.kube.pods(ident)
+            for d in pending:
+                sel = (d.spec.selector.matchLabels or {}) if d.spec.selector else {}
+                for p, msg in _pod_problems(pods):
+                    restarts = max((c.restartCount for c in (p.status.containerStatuses or [])), default=0)
+                    if _matches(p, sel) and ("ImagePull" in msg or restarts >= 4):
+                        return False, f"{d.metadata.name}: {msg}"
+        return False, None
+
+    # --- changing ---------------------------------------------------------------
+
+    async def extend(self, ident: str, ttl: str, actor: Actor) -> Instance:
+        ns = await self._ns(ident)
+        inst = self._from_ns(ns)
+        if inst.state == "destroying":
+            raise Conflict(f"{ident} is being destroyed.")
+        lim = self.cfg.limits
+        try:
+            add = durations.parse(ttl)
+        except ValueError as e:
+            raise InvalidSpec(str(e))
+        if add > lim.td("max_ttl"):
+            raise InvalidSpec(f"You can extend by at most {lim.max_ttl} at a time.")
+        cap = inst.created_at + lim.td("max_lifetime")
+        new = min(max(inst.expires_at, now()) + add, cap)
+        msg = None
+        if new == cap:
+            msg = f"Capped at the {lim.max_lifetime} maximum lifetime."
+        await self._set(ident, message=msg, **{A_EXPIRES: iso(new), A_TIMELINE: await self._timeline(ns, "extended", f"Extended by {ttl} ({actor.id})")})
+        return await self.get(ident)
+
+    async def run_action(self, ident: str, action: str, actor: Actor, timeout: float = 180) -> Instance:
+        ns = await self._ns(ident)
+        inst = self._from_ns(ns)
+        if inst.state not in ("ready", "failed"):
+            raise Conflict(f"{ident} is {inst.state}; wait until it's ready.", hint="wait_until_ready blocks until then.")
+        tpl = self.catalog.get(inst.template)
+        if action not in tpl.actions:
+            raise InvalidSpec(
+                f"Template {tpl.name!r} has no action {action!r}.",
+                hint="Actions: " + (", ".join(sorted(tpl.actions)) or "none"),
+            )
+        spec = tpl.actions[action]
+        rendered = await self._rendered(ident)
+        manifest = rendered.actions.get(action)
+        if manifest is None:
+            raise InvalidSpec(f"Action {action!r} isn't available with this instance's components.")
+        manifest = json.loads(json.dumps(manifest))
+        job_name = f"{manifest['metadata']['name']}-{int(time.time())}"
+        manifest["metadata"]["name"] = job_name
+        manifest.setdefault("spec", {})["ttlSecondsAfterFinished"] = 3600
+        await self.kube.apply(manifest)
+        deadline = time.monotonic() + timeout
+        while True:
+            job = await self.kube.job(ident, job_name)
+            if job and job.status and (job.status.succeeded or 0) > 0:
+                break
+            if job and _job_failed(job):
+                raise MayflyError(f"{spec.title or action} failed (Job {job_name}).", hint=f"get_logs with component {job_name} shows why.")
+            if time.monotonic() > deadline:
+                raise MayflyError(f"{spec.title or action} is still running after {int(timeout)}s (Job {job_name}).")
+            await asyncio.sleep(2)
+        for dep in spec.restart:
+            await self.kube.restart(ident, dep)
+        while spec.restart and time.monotonic() < deadline:
+            deps = {d.metadata.name: d for d in await self.kube.deployments(ident)}
+            if all(_rolled(deps.get(n)) for n in spec.restart):
+                break
+            await asyncio.sleep(2)
+        await self._set(ident, **{A_TIMELINE: await self._timeline(ns, action, f"{spec.title or action} ({actor.id})")})
+        return await self.get(ident)
+
+    async def destroy(self, ident: str, actor: Actor | None = None) -> Instance:
+        ns = await self._ns(ident)
+        inst = self._from_ns(ns)
+        if inst.state != "destroying":
+            await self._set(ident, state="destroying", message=f"Destroyed by {actor.id if actor else 'the reaper'}.")
+        await self._delete_dns(ns)
+        await self.kube.delete_namespace(ident)
+        inst.state = "destroying"
+        return inst
+
+    async def _delete_dns(self, ns) -> None:
+        ident = ns.metadata.name
+        a = ns.metadata.annotations or {}
+        records = json.loads(a.get(A_DNS) or "{}")
+        for fqdn in json.loads(a.get(A_HOSTS) or "{}").values():
+            await self.dns.delete(records.get(fqdn), fqdn, ident)
+
+    async def reap(self, everything: bool = False) -> dict:
+        """Delete expired instances, then sweep DNS records nobody owns."""
+        reaped, kept = [], 0
+        names = set()
+        for ns in await self.kube.managed_namespaces():
+            names.add(ns.metadata.name)
+            if ns.status and ns.status.phase == "Terminating":
+                continue
+            a = ns.metadata.annotations or {}
+            expires = parse_iso(a.get(A_EXPIRES))
+            created = parse_iso(a.get(A_CREATED)) or ns.metadata.creationTimestamp
+            lifetime_over = created and now() - created > self.cfg.limits.td("max_lifetime") + timedelta(hours=1)
+            if everything or expires is None or expires <= now() or lifetime_over:
+                try:
+                    await self.destroy(ns.metadata.name)
+                    reaped.append(ns.metadata.name)
+                except Exception:
+                    log.exception("reap %s", ns.metadata.name)
+            else:
+                kept += 1
+        swept = []
+        for rec in await self.dns.owned():
+            owner_ns = rec.comment.removeprefix(self.cfg.dns.comment_prefix)
+            if owner_ns not in names:
+                try:
+                    await self.dns.delete(rec.id, rec.name, owner_ns)
+                    swept.append(rec.name)
+                except Exception:
+                    log.exception("sweep %s", rec.name)
+        return {"reaped": reaped, "kept": kept, "dns_swept": swept}
+
+    # --- looking inside ---------------------------------------------------------
+
+    async def logs(self, ident: str, component: str, tail: int = 200) -> str:
+        await self._ns(ident)
+        tail = max(1, min(tail, 2000))
+        deps = {d.metadata.name: d for d in await self.kube.deployments(ident)}
+        if component in deps:
+            sel = deps[component].spec.selector.matchLabels or {}
+        else:
+            tpl_labels = {}
+            inst = await self.get(ident)
+            tpl = self.catalog.templates.get(inst.template)
+            if tpl:
+                tpl_labels = {v: k for k, v in tpl.component_labels.items()}
+            if component in tpl_labels and tpl_labels[component] in deps:
+                sel = deps[tpl_labels[component]].spec.selector.matchLabels or {}
+            else:
+                sel = {"job-name": component}
+        pods = await self.kube.pods(ident, labels=sel)
+        if not pods:
+            names = sorted(deps) + sorted(j.metadata.name for j in await self.kube.jobs(ident))
+            raise NotFound(f"No pods for {component!r} in {ident}.", hint="Components: " + ", ".join(names))
+        pod = sorted(pods, key=lambda p: p.metadata.creationTimestamp or now())[-1]
+        try:
+            return await self.kube.logs(ident, pod.metadata.name, tail=tail)
+        except ApiError as e:
+            return f"(no logs yet: {e.status.message})"
+
+    async def diagnose(self, ident: str, log_lines: int = 40) -> Diagnosis:
+        inst = await self.get(ident, detail=True)
+        problems = [f"{c.label}: {c.problem}" for c in inst.components or [] if c.problem]
+        if inst.message and inst.state == "failed":
+            problems.insert(0, inst.message)
+        events = []
+        try:
+            for e in (await self.kube.events(ident))[-15:]:
+                if e.type == "Warning":
+                    obj = e.involvedObject
+                    events.append(f"{obj.kind}/{obj.name}: {e.reason}: {e.message}")
+        except Exception:
+            pass
+        logs = {}
+        for c in inst.components or []:
+            if c.problem or (c.kind == "Job" and c.detail == "failed"):
+                try:
+                    logs[c.name] = await self.logs(ident, c.name, tail=log_lines)
+                except Exception:
+                    pass
+        return Diagnosis(instance=inst, problems=problems, events=events, logs=logs)
+
+    async def wait(self, ident: str, timeout: float = 600) -> Diagnosis:
+        deadline = time.monotonic() + max(1, min(timeout, 900))
+        while True:
+            inst = await self.get(ident)
+            if inst.state in ("ready", "failed", "expired", "destroying") or time.monotonic() >= deadline:
+                break
+            self.wake.set()
+            await asyncio.sleep(2)
+        if inst.state == "ready":
+            return Diagnosis(instance=await self.get(ident, detail=True))
+        return await self.diagnose(ident)
+
+    async def run(self) -> None:
+        """Background loop: provisioning, and waking on demand."""
+        while True:
+            try:
+                await self.reconcile()
+            except Exception:
+                log.exception("reconcile loop")
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=self.cfg.reconcile_interval)
+            except TimeoutError:
+                pass
+            self.wake.clear()
+
+
+# --- helpers --------------------------------------------------------------------
+
+
+def _present(rendered: Rendered, names: list[str]) -> bool:
+    have = {o["metadata"]["name"] for o in rendered.objects if o.get("kind") == "Deployment"}
+    return bool(have & set(names))
+
+
+def _state_for(tpl: Template, steps: list[str], idx: int) -> str:
+    if idx >= len(steps):
+        return "ready"
+    step = next((s for s in tpl.pipeline if s.name == steps[idx]), None)
+    return step.state if step else "provisioning"
+
+
+def _job_failed(job) -> bool:
+    for c in (job.status.conditions or []) if job.status else []:
+        if c.type == "Failed" and c.status == "True":
+            return True
+    return False
+
+
+def _rolled(d) -> bool:
+    if d is None:
+        return True
+    want = d.spec.replicas if d.spec.replicas is not None else 1
+    st = d.status
+    return bool(
+        st
+        and (st.observedGeneration or 0) >= (d.metadata.generation or 0)
+        and (st.updatedReplicas or 0) >= want
+        and (st.availableReplicas or 0) >= want
+        and (st.replicas or 0) <= want
+    )
+
+
+def _matches(pod, selector: dict) -> bool:
+    labels = pod.metadata.labels or {}
+    return bool(selector) and all(labels.get(k) == v for k, v in selector.items())
+
+
+def _pod_problems(pods) -> list[tuple[object, str]]:
+    out = []
+    for p in pods:
+        for c in (p.status.containerStatuses or []) + (p.status.initContainerStatuses or []) if p.status else []:
+            w = c.state.waiting if c.state else None
+            if w and w.reason in BAD_WAIT:
+                last = c.lastState.terminated if c.lastState else None
+                why = f" (last exit: {last.reason}, code {last.exitCode})" if last else ""
+                out.append((p, f"{c.name} {w.reason}{why}, {c.restartCount} restarts"))
+            elif c.lastState and c.lastState.terminated and c.lastState.terminated.reason == "OOMKilled" and not c.ready:
+                out.append((p, f"{c.name} was OOMKilled, {c.restartCount} restarts"))
+        if p.status and p.status.phase == "Pending":
+            for cond in p.status.conditions or []:
+                if cond.type == "PodScheduled" and cond.status == "False" and cond.message:
+                    out.append((p, f"can't be scheduled: {cond.message}"))
+    return out

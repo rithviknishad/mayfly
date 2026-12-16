@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Templates{% endblock %}
+{% block main %}
+<div class="titlebar">
+  <div>
+    <h1 class="h">Templates</h1>
+    <p class="sub">What Mayfly can create. Each template is a kustomize base plus optional components; profiles are named presets.</p>
+  </div>
+</div>
+<div class="tpl-grid">
+  {% for t in catalog %}
+  <section class="card" aria-labelledby="tpl-{{ t.name }}">
+    <div class="titlebar">
+      <div>
+        <h2 id="tpl-{{ t.name }}">{{ t.title or t.name }} <code class="host">{{ t.name }}</code></h2>
+        {% if t.description %}<p class="sub">{{ t.description }}</p>{% endif %}
+      </div>
+      <a class="btn" href="/new?template={{ t.name|urlencode }}">Create from {{ t.name }}</a>
+    </div>
+
+    {% if t.profiles %}
+    <h5>Profiles</h5>
+    <dl class="deflist">
+      {% for pname, p in t.profiles.items() %}
+      <dt>{{ pname }}{% if pname == t.default_profile %} <span class="chip">default</span>{% endif %}</dt>
+      <dd>
+        {{ p.description or p.title }}
+        {% if p.components %}<div class="chips">{% for c in p.components %}<span class="chip">{{ c }}</span>{% endfor %}</div>{% endif %}
+      </dd>
+      {% endfor %}
+    </dl>
+    {% endif %}
+
+    {% if t.components %}
+    <h5>Components</h5>
+    <dl class="deflist">
+      {% for cname, c in t.components.items() %}
+      <dt>{{ cname }}</dt>
+      <dd>{{ c.description or c.title }}</dd>
+      {% endfor %}
+    </dl>
+    {% endif %}
+
+    {% if t.images %}
+    <h5>Image slots</h5>
+    <dl class="deflist">
+      {% for slot, s in t.images.items() %}
+      <dt>{{ slot }}</dt>
+      <dd><code>{{ s.default }}</code>{% if s.refs %} · refs: {{ s.refs|list|join(', ') }}{% endif %}{% if s.pattern %} · other refs: <code>{{ s.pattern }}</code>{% endif %}</dd>
+      {% endfor %}
+    </dl>
+    {% endif %}
+
+    {% if t.env or t.actions %}
+    <h5>Env groups and actions</h5>
+    <div class="chips">
+      {% for group, cm in t.env.items() %}<span class="chip">env · {{ group }}</span>{% endfor %}
+      {% for a, spec in t.actions.items() %}<span class="chip" title="{{ spec.description }}">action · {{ a }}</span>{% endfor %}
+    </div>
+    {% endif %}
+  </section>
+  {% else %}
+  <div class="empty"><b>No templates loaded</b><p>Mayfly found no <code>template.yaml</code> files in its templates directory.</p></div>
+  {% endfor %}
+</div>
+{% endblock %}

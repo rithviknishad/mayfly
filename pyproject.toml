@@ -1,0 +1,41 @@
+[project]
+name = "mayfly"
+version = "0.1.0"
+description = "Ephemeral, TTL-reaped app instances on Kubernetes, driven by agents over MCP and by people through a web portal."
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "rithviknishad", email = "rithviknishad@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "cryptography>=51.0.1",
+    "fastmcp>=4.2.10",
+    "httpx>=0.29.0",
+    "itsdangerous>=2.2.0",
+    "jinja2>=3.1.6",
+    "lightkube>=1.0.3",
+    "pydantic>=2.14.4",
+    "pyyaml>=6.0.5",
+    "uvicorn>=0.58.0",
+]
+
+[project.scripts]
+mayfly = "mayfly.cli:main"
+mayfly-server = "mayfly.app:main"
+mayfly-reaper = "mayfly.reaper:main"
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

@@ -1,0 +1,47 @@
+{% from "_macros.html" import ttl, destroy_confirm %}
+<section id="rows" class="list" aria-label="Instances" aria-live="polite"
+  hx-get="/instances/rows?show={{ show }}" hx-trigger="sse:changed delay:600ms, mayfly-changed from:body, every 60s" hx-swap="outerHTML">
+  <p class="sub">{{ live_count }} live of {{ cap }} allowed{% if show != 'all' %} · showing {{ 'yours' if show == 'mine' else 'agent-created' }}{% endif %}</p>
+  {% for i in items %}
+  <article class="row {{ i.state }}" id="row-{{ i.id }}">
+    <div class="name">
+      <a href="/i/{{ i.id }}">{{ i.name }}</a>
+      <code class="host">{{ host(i) }}</code>
+    </div>
+    <div class="right">
+      <span class="pill {{ i.state }}">{{ i.state }}</span>
+      {{ ttl(i) }}
+    </div>
+    <div class="meta">
+      <span><span class="k">{{ who(i, login) }}</span><span class="v">{{ i.owner }}</span></span>
+      <span><span class="k">{{ i.template }}</span><span class="v">{{ i.profile or "custom" }}</span></span>
+      {% if i.state in ("provisioning", "seeding") %}
+      <span class="prog">step {{ i.step_index }} of {{ i.step_count }}{% if i.step_title %} · {{ i.step_title }}{% endif %}</span>
+      {% endif %}
+      {% if i.state == "failed" and i.message %}<span class="err">{{ i.message }}</span>{% endif %}
+    </div>
+    <div class="right actions">
+      {% if i.state == "ready" and i.app_url %}<a class="btn small" href="{{ i.app_url }}" target="_blank" rel="noopener">Open ↗</a>{% endif %}
+      {% if i.state in ("failed", "provisioning", "seeding") %}<a class="btn small" href="/i/{{ i.id }}#logs">Logs</a>{% endif %}
+      {% if i.state in ("provisioning", "seeding", "ready", "failed") %}
+      <button type="button" class="btn small" hx-post="/i/{{ i.id }}/extend" hx-vals='{"ttl": "1h"}' hx-target="#flash" hx-disabled-elt="this">Extend 1h</button>
+      {% if can_reset(i) %}
+      <button type="button" class="btn small" hx-post="/i/{{ i.id }}/reset" hx-target="#flash" hx-disabled-elt="this"><span class="idle">Reset DB</span><span class="busy">Resetting…</span></button>
+      {% endif %}
+      {{ destroy_confirm(i) }}
+      {% endif %}
+    </div>
+  </article>
+  {% else %}
+  <div class="empty">
+    {% if show == "all" %}
+    <b>No instances yet</b>
+    <p>Create one, or ask an agent to call <code>create_instance</code>.</p>
+    <a class="btn primary" href="/new">New instance</a>
+    {% else %}
+    <b>Nothing here</b>
+    <p>{{ "You have no live instances." if show == "mine" else "No agent-created instances right now." }} <a href="/instances">Show all</a></p>
+    {% endif %}
+  </div>
+  {% endfor %}
+</section>

@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - whoami.yaml
+configMapGenerator:
+  - name: hello-env
+    literals:
+      - "WHOAMI_NAME={{id}}"

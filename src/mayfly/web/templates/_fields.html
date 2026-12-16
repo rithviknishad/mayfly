@@ -1,0 +1,76 @@
+{% set tpl = fields.tpl %}
+{% if not tpl %}
+<p class="hint">No templates are loaded, so there's nothing to create yet.</p>
+{% else %}
+{% set profile = fields.profile %}
+<fieldset class="fld">
+  <legend>Profile</legend>
+  <div class="choices">
+    {% for pname, p in tpl.profiles.items() %}
+    <label class="choice" title="{{ p.title or pname }}">
+      <input type="radio" name="profile" value="{{ pname }}"{% if pname == fields.profile_name %} checked{% endif %}
+        hx-get="/new/fields" hx-include="#create-form" hx-target="#fields" hx-trigger="change">
+      <span>{{ pname }}</span>
+    </label>
+    {% endfor %}
+  </div>
+  {% if profile and profile.description %}<span class="hint">{{ profile.description }}</span>{% endif %}
+</fieldset>
+
+<div class="row2">
+  <label class="fld">
+    <span class="lbl">Lifetime</span>
+    <select name="ttl">
+      {% for t in fields.ttl_choices %}
+      <option value="{{ t }}"{% if t == fields.ttl %} selected{% endif %}>{{ t }}</option>
+      {% endfor %}
+    </select>
+    <span class="hint">Up to {{ fields.max_ttl }} now. Extend later, up to {{ fields.max_lifetime }} in total.</span>
+  </label>
+</div>
+
+{% if tpl.images %}
+<div class="row2">
+  {% for slot, s in tpl.images.items() %}
+  <label class="fld">
+    <span class="lbl">{{ s.title or slot }}</span>
+    <input type="text" name="image.{{ slot }}" class="mono" autocomplete="off" placeholder="{{ (s.refs|list)[0] if s.refs else s.default }}" value="{{ fields.form.get('image.' ~ slot, '') }}">
+    <span class="hint">A ref with a published image{% if s.refs %} ({{ s.refs|join(', ') }}){% endif %}, or a full image reference. Empty uses <code>{{ s.default }}</code>.{% if s.when and s.when.not_component %} Not used with {{ s.when.not_component }}.{% endif %}</span>
+  </label>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if tpl.components %}
+<fieldset class="fld">
+  <legend>Components</legend>
+  <input type="hidden" name="components-present" value="1">
+  <div class="toggles">
+    {% for cname, c in tpl.components.items() %}
+    <label class="tg">
+      <input type="checkbox" name="component.{{ cname }}" value="1"{% if cname in fields.chosen %} checked{% endif %}>
+      <span class="sw" aria-hidden="true"></span>
+      <span class="txt"><span>{{ c.title or cname }}</span>{% if c.description %}<small>{{ c.description }}</small>{% endif %}</span>
+    </label>
+    {% endfor %}
+  </div>
+</fieldset>
+{% endif %}
+
+{% for group, cm in tpl.env.items() %}
+<label class="fld">
+  <span class="lbl">Env overrides · {{ group }}</span>
+  <textarea name="env.{{ group }}" class="mono" rows="3" placeholder="KEY=value, one per line">{{ fields.form.get('env.' ~ group, '') }}</textarea>
+  <span class="hint">Merged into <code>{{ cm }}</code>. Values may use <code>{{ '{{host}}' }}</code> and <code>{{ '{{origin}}' }}</code>; they aren't secret.{% if profile and profile.env.get(group) %} The profile already sets {{ profile.env[group]|list|join(', ') }}.{% endif %}</span>
+</label>
+{% endfor %}
+
+<details class="adv"{% if fields.form.get('patches') %} open{% endif %}>
+  <summary>Raw patches (advanced)</summary>
+  <label class="fld">
+    <span class="lbl">Kustomize patches, as a YAML list</span>
+    <textarea name="patches" class="mono" rows="6" placeholder="- target: {kind: Deployment, name: care-backend}&#10;  patch: |-&#10;    - op: replace&#10;      path: /spec/replicas&#10;      value: 2">{{ fields.form.get('patches', '') }}</textarea>
+    <span class="hint">Each item has a <code>patch</code> and a <code>target</code>. Patches can only change objects the template creates.</span>
+  </label>
+</details>
+{% endif %}

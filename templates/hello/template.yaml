@@ -1,0 +1,41 @@
+# The smallest useful template: one whoami container behind the instance's
+# host. It proves the engine is template-agnostic, makes a cheap smoke test
+# for DNS + tunnel + Ingress, and is what the integration tests run.
+name: hello
+title: Hello
+description: >-
+  One traefik/whoami container that echoes the request back. Use it to check
+  that DNS, the tunnel and routing work, in seconds and almost no memory.
+default_profile: default
+hosts: [app]
+
+images:
+  app:
+    title: whoami
+    name: whoami
+    default: docker.io/traefik/whoami:v1.11.0
+
+components:
+  slow-start:
+    title: Slow start
+    description: Adds a 20-second pipeline Job before the app counts as ready (for testing).
+
+env:
+  app: hello-env
+
+pipeline:
+  - name: warmup
+    title: Warm-up
+    job: warmup
+  - name: serve
+    title: App up
+    wait: [whoami]
+
+actions:
+  touch:
+    title: Touch
+    description: Runs a no-op Job, to exercise actions.
+    job: touch
+
+urls:
+  - { name: App, path: / }

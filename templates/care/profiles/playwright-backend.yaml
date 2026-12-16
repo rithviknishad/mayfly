@@ -1,0 +1,14 @@
+title: Playwright (backend only)
+description: >-
+  API only, with demo fixtures and care_fe's Playwright CI settings. For a
+  care_fe checkout: set REACT_CARE_API_URL to the instance origin and run
+  npm run playwright:test (it builds and serves the SPA on localhost:4000).
+components: [fixtures, backend-only]
+env:
+  backend:
+    DJANGO_DEBUG: "true"
+    DISABLE_RATELIMIT: "true"
+    MAINTAIN_PATIENT_PHONE_NUMBER_IDENTIFIER: "true"
+    MAX_QUESTIONNAIRE_TEXT_RESPONSE_SIZE: "500"
+    JWT_ACCESS_TOKEN_LIFETIME: "60"
+    JWT_REFRESH_TOKEN_LIFETIME: "120"

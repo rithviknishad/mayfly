@@ -1,0 +1,11 @@
+{
+  "name": "mayfly",
+  "owner": { "name": "rithviknishad" },
+  "plugins": [
+    {
+      "name": "mayfly",
+      "source": "./plugin",
+      "description": "Throwaway CARE instances through the Mayfly MCP server, plus the skill for using them."
+    }
+  ]
+}

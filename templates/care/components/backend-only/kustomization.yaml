@@ -1,0 +1,32 @@
+# No SPA: the API answers on every path, and CORS accepts localhost dev
+# servers so a care_fe checkout can use this instance as its backend
+# (REACT_CARE_API_URL=<origin>, then npm run preview or npm run dev).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: care-fe
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: care-fe
+  - target: { kind: Ingress, name: care }
+    patch: |-
+      - op: replace
+        path: /spec/rules/0/http/paths
+        value:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: care-backend, port: { number: 9000 } }
+configMapGenerator:
+  - name: care-backend-env
+    behavior: merge
+    literals:
+      - 'CORS_ALLOWED_ORIGIN_REGEXES=["^http://localhost:[0-9]+$", "^http://127.0.0.1:[0-9]+$"]'

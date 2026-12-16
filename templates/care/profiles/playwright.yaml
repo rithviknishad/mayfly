@@ -1,0 +1,16 @@
+title: Playwright (full stack)
+description: >-
+  SPA + API on one origin with demo fixtures and the backend settings
+  care_fe's Playwright CI uses: DEBUG on, no login rate limit, long-lived
+  tokens. Point Playwright's baseURL at the instance. CORS also accepts
+  localhost, so a local preview build can use it as its backend too.
+components: [fixtures]
+env:
+  backend:
+    DJANGO_DEBUG: "true"
+    DISABLE_RATELIMIT: "true"
+    MAINTAIN_PATIENT_PHONE_NUMBER_IDENTIFIER: "true"
+    MAX_QUESTIONNAIRE_TEXT_RESPONSE_SIZE: "500"
+    JWT_ACCESS_TOKEN_LIFETIME: "60"
+    JWT_REFRESH_TOKEN_LIFETIME: "120"
+    CORS_ALLOWED_ORIGIN_REGEXES: '["^http://localhost:[0-9]+$", "^http://127.0.0.1:[0-9]+$"]'

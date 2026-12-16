@@ -1,0 +1,101 @@
+{% from "_macros.html" import ttl %}
+<section id="live" class="live" aria-live="polite"
+  {% if inst.state not in ("destroying",) %}hx-get="/i/{{ inst.id }}/status" hx-trigger="every 5s, sse:changed delay:600ms, mayfly-changed from:body" hx-swap="outerHTML"{% endif %}>
+  <div class="metas">
+    <span class="pill {{ inst.state }}">{{ inst.state }}</span>
+    <span><span class="k">owner</span>{{ inst.owner }}</span>
+    <span><span class="k">created by</span>{{ inst.created_by }}</span>
+    <span><span class="k">profile</span>{{ inst.template }} / {{ inst.profile or "custom" }}</span>
+    <span><span class="k">expires</span>{{ inst.expires_at|clock }} UTC · {{ ttl(inst) }}</span>
+  </div>
+
+  {% if inst.state in ("provisioning", "seeding") %}
+  <div class="card progress">
+    <div class="steps" aria-hidden="true">
+      {% for n in range(1, inst.step_count + 1) %}<span class="{{ 'done' if n < inst.step_index else ('now' if n == inst.step_index else '') }}"></span>{% endfor %}
+    </div>
+    <p>Step {{ inst.step_index }} of {{ inst.step_count }}{% if inst.step_title %}: <b>{{ inst.step_title }}</b>{% endif %}. A cold start takes a few minutes; this page updates by itself.</p>
+    {% if inst.message %}<p class="hint">{{ inst.message }}</p>{% endif %}
+  </div>
+  {% elif inst.state == "destroying" %}
+  <div class="card progress"><p>Being destroyed. Its URL stops working in a few seconds.</p></div>
+  {% elif inst.state == "expired" %}
+  <div class="card progress"><p>Expired. The reaper deletes it on its next run, within a few minutes.</p></div>
+  {% elif inst.message and inst.state != "failed" %}
+  <p class="hint">{{ inst.message }}</p>
+  {% endif %}
+
+  {% if inst.state == "failed" %}
+  <div class="card problems">
+    <h5>What went wrong</h5>
+    {% if diag and diag.problems %}
+    <ul>{% for p in diag.problems %}<li>{{ p }}</li>{% endfor %}</ul>
+    {% elif inst.message %}
+    <p>{{ inst.message }}</p>
+    {% else %}
+    <p>The instance failed without a message. Check the logs below.</p>
+    {% endif %}
+    {% if diag and diag.events %}
+    <details><summary>Warning events ({{ diag.events|length }})</summary><pre class="code">{{ diag.events|join('\n') }}</pre></details>
+    {% endif %}
+    {% if diag and diag.logs %}
+    {% for name, text in diag.logs.items() %}
+    <details><summary>Last log lines · {{ name }}</summary><pre class="code">{{ text }}</pre></details>
+    {% endfor %}
+    {% endif %}
+    <p class="hint">A failed instance still holds a slot. Destroy it once you've read this, fix the cause, then create it again.</p>
+  </div>
+  {% endif %}
+
+  <div class="grid3">
+    <div class="card">
+      <h5>Components</h5>
+      {% if inst.components %}
+      <ul class="li">
+        {% for c in inst.components %}
+        <li>
+          <span><span class="dot {{ 'bad' if c.problem or c.detail == 'failed' else ('done' if c.kind == 'Job' and c.ready else ('' if c.ready else 'wait')) }}"></span>{{ c.label }}{% if c.problem %}<span class="problem">{{ c.problem }}</span>{% endif %}</span>
+          <span class="r">{{ c.detail }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="hint">No components yet.</p>
+      {% endif %}
+    </div>
+    <div class="card">
+      <h5>Timeline</h5>
+      <ul class="li">
+        {% for t in inst.timeline %}
+        <li><span>{{ t.title }}</span><span class="r">{{ t.at|clock }}</span></li>
+        {% endfor %}
+        {% if inst.state in ("provisioning", "seeding") and inst.step_title %}
+        <li class="pending"><span>{{ inst.step_title }}…</span><span class="r">now</span></li>
+        {% endif %}
+      </ul>
+    </div>
+    <div class="card">
+      <h5>Fixture logins</h5>
+      {% if inst.logins %}
+      {% for lg in inst.logins %}
+      <div class="cred">
+        <span>{{ lg.username }} / {{ lg.password }}{% if lg.note %} <small>{{ lg.note }}</small>{% endif %}</span>
+        <button type="button" class="copy" data-copy="{{ lg.password }}" aria-label="Copy the password for {{ lg.username }}">Copy</button>
+      </div>
+      {% endfor %}
+      {% else %}
+      <p class="hint">This profile loads no fixture users.</p>
+      {% endif %}
+      <h5>URLs</h5>
+      {% if inst.urls %}
+      <ul class="li">
+        {% for u in inst.urls %}
+        <li><span>{{ u.name }}</span><a class="r" href="{{ u.url }}" target="_blank" rel="noopener">{{ u.url|urlpath }} ↗</a></li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="hint">No URLs yet.</p>
+      {% endif %}
+    </div>
+  </div>
+</section>

@@ -1,0 +1,17 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: warmup
+  labels: { mayfly.rithviknishad.dev/step: warmup }
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: warmup
+          image: busybox:1.37
+          command: [sh, -c, "echo warming up; sleep 20; echo done"]
+          resources:
+            requests: { cpu: 5m, memory: 8Mi }
+            limits: { memory: 16Mi }

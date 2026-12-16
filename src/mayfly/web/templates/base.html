@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "historyCacheSize": 0, "refreshOnHistoryMiss": true}'>
+<title>{% block title %}Mayfly{% endblock %} · Mayfly</title>
+<link rel="icon" href="/static/favicon.svg?v={{ v }}" type="image/svg+xml">
+<link rel="stylesheet" href="/static/tokens.css?v={{ v }}">
+<link rel="stylesheet" href="/static/app.css?v={{ v }}">
+<script src="/static/app.js?v={{ v }}"></script>
+<script src="/static/vendor/htmx-2.0.4.min.js" defer></script>
+<script src="/static/vendor/htmx-ext-sse-2.2.2.js" defer></script>
+</head>
+<body{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
+{% if login %}
+<header class="top">
+  <div class="wrap">
+    <a class="logo" href="/instances">Mayfly<span>.</span></a>
+    <nav class="nav" aria-label="Main">
+      <a href="/instances"{% if path.startswith('/instances') or path.startswith('/i/') %} aria-current="page"{% endif %}>Instances</a>
+      <a href="/new"{% if path.startswith('/new') %} aria-current="page"{% endif %}>New instance</a>
+      <a href="/templates"{% if path.startswith('/templates') %} aria-current="page"{% endif %}>Templates</a>
+      <a href="/tokens"{% if path.startswith('/tokens') %} aria-current="page"{% endif %}>Tokens</a>
+    </nav>
+    <div class="user">
+      <button type="button" class="linkish theme-btn" id="theme-toggle" aria-label="Change theme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/></svg>
+        <span data-theme-label>System</span>
+      </button>
+      <span class="avatar" aria-hidden="true">{{ login[:1] }}</span>
+      <span>{{ login }}</span>
+      <form method="post" action="/logout">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="linkish">Sign out</button>
+      </form>
+    </div>
+  </div>
+</header>
+{% endif %}
+<main>
+  <div class="wrap">
+    <div id="flash" class="flash" role="status" aria-live="polite">{% if flash %}{% include "_flash.html" %}{% endif %}</div>
+    {% block main %}{% endblock %}
+  </div>
+</main>
+{% if login %}
+<footer class="foot">
+  <div class="wrap">
+    <span>Mayfly {{ v }}</span>
+    <span>Instances are deleted automatically when they expire.</span>
+    <span>Agents connect to <code>{{ public_url }}/mcp</code> with a token.</span>
+  </div>
+</footer>
+{% endif %}
+</body>
+</html>
