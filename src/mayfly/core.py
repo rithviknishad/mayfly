@@ -33,6 +33,7 @@ from . import (
 )
 from .config import Config
 from .dns import Provider
+from .dnscheck import Propagation
 from .errors import Conflict, InvalidSpec, LimitReached, MayflyError, NotFound, Unavailable
 from .kube import Kube, gather_limited
 from .models import (
@@ -70,6 +71,10 @@ A_IMAGES = f"{ANN}/images"
 A_GOLDEN = f"{ANN}/golden"  # the golden database this instance is (or will be) cloned from
 A_BUILD = f"{ANN}/golden-build"  # build database, until the golden is published
 A_GOLDEN_HIT = f"{ANN}/golden-hit"  # "true" when the golden already existed at create
+# Set once create has applied everything. The provisioning loop leaves an
+# instance alone until then; otherwise it can see a namespace whose
+# Deployments don't exist yet and call the wait step done.
+A_APPLIED = f"{ANN}/applied"
 
 SPEC_CM = "mayfly-spec"
 PUBLISH = "publish"  # engine step after the golden steps of a cold build
@@ -123,6 +128,9 @@ class Mayfly:
         self.resolver = resolver or images.Resolver()
         self.pg = pg
         self.strategy = hosts.strategy(cfg.hosts)
+        # Only when Mayfly makes the records: then they're new, and a lookup
+        # before they reach the nameservers gets NXDOMAIN cached downstream.
+        self.propagation = Propagation(cfg.hosts.zone) if cfg.dns.provider == "cloudflare" else None
         self.wake = asyncio.Event()
         self._create_lock = asyncio.Lock()
 
@@ -460,6 +468,7 @@ class Mayfly:
             )
             for obj in rendered.objects:
                 await self.kube.apply(obj)
+            await self.kube.annotate_namespace(ident, {A_APPLIED: "true"})
         except Exception as e:  # leave a failed instance behind to inspect
             msg = e.message if isinstance(e, MayflyError) else f"{type(e).__name__}: {e}"
             log.exception("create %s failed", ident)
@@ -544,11 +553,15 @@ class Mayfly:
             if inst.state not in ("provisioning", "seeding"):
                 return
             a = ns.metadata.annotations or {}
+            if a.get(A_APPLIED) != "true":
+                if now() - inst.created_at > timedelta(minutes=5):
+                    await self._set(ident, state="failed", message="Create didn't finish applying the instance.")
+                return
             steps = json.loads(a.get(A_STEPS) or "[]")
             idx = int(a.get(A_STEP_INDEX) or 0)
             tpl = self.catalog.templates.get(inst.template)
             if idx >= len(steps):
-                await self._set(ident, state="ready", message=None, **{A_TIMELINE: await self._timeline(ns, "ready", "Ready")})
+                await self._finish(ns, inst)
                 return
             name = steps[idx]
             if name == PUBLISH:
@@ -582,13 +595,9 @@ class Mayfly:
                     A_STEP_STARTED: iso(now()),
                     A_TIMELINE: await self._timeline(ns, name, step.title or name),
                 }
-                if nxt >= len(steps):
-                    tl = json.loads(extra[A_TIMELINE])
-                    tl.append({"step": "ready", "title": "Ready", "at": iso(now())})
-                    extra[A_TIMELINE] = _j(tl)
-                    await self._set(ident, state="ready", message=None, **extra)
-                else:
-                    await self._set(ident, state=_state_for(tpl, steps, nxt), message=None, **extra)
+                # After the last step, _finish (next pass) checks DNS and
+                # marks the instance ready.
+                await self._set(ident, state=_state_for(tpl, steps, nxt) if nxt < len(steps) else None, message=None, **extra)
                 self.wake.set()
                 return
             if problem:
@@ -600,6 +609,22 @@ class Mayfly:
                 )
         except Exception:
             log.exception("reconcile %s", ident)
+
+    async def _finish(self, ns, inst: Instance) -> None:
+        """Ready once the public names resolve at the zone's nameservers."""
+        ident = ns.metadata.name
+        a = ns.metadata.annotations or {}
+        if self.propagation:
+            pending = [h for h in inst.hosts.values() if not await self.propagation.served(h)]
+            started = parse_iso(a.get(A_STEP_STARTED)) or now()
+            if pending and now() - started < timedelta(minutes=3):
+                if a.get(A_MESSAGE) != "Waiting for the public name to resolve.":
+                    await self._set(ident, message="Waiting for the public name to resolve.")
+                return
+            if pending:
+                log.warning("%s: %s still not served after 3 minutes; marking ready anyway", ident, pending)
+        await self._set(ident, state="ready", message=None, **{A_TIMELINE: await self._timeline(ns, "ready", "Ready")})
+        self.wake.set()
 
     async def _publish(self, ns) -> str:
         """Golden steps are done: the build becomes the golden (unless another
@@ -649,12 +674,16 @@ class Mayfly:
         return False, None
 
     async def _wait_step(self, ident: str, names: list[str], started: datetime) -> tuple[bool, str | None]:
+        rendered = await self._rendered(ident)
+        expected = {o["metadata"]["name"] for o in rendered.objects if o.get("kind") == "Deployment"}
         deps = {d.metadata.name: d for d in await self.kube.deployments(ident)}
         pending = []
         for n in names:
+            if n not in expected:
+                continue  # switched off by a component (e.g. care-fe in backend-only)
             d = deps.get(n)
             if d is None:
-                continue
+                return False, None  # not applied yet: never "done" by absence
             want = d.spec.replicas if d.spec.replicas is not None else 1
             st = d.status
             ok = st and (st.availableReplicas or 0) >= want and (st.updatedReplicas or 0) >= want

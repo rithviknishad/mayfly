@@ -412,3 +412,43 @@ async def test_logs_show_every_container_including_failed_init():
     out = await core.logs("mf-care-x-abcd", "reset-1")
     assert "== restore ==" in out and "connection refused" in out
     assert "== flush-redis ==\n(not started)" in out
+
+
+async def test_wait_step_is_never_done_by_absence():
+    """The race behind instances reported ready in 5 seconds: before create
+    has applied its Deployments, the wait step must not count as done."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace as NS
+
+    from mayfly.core import Mayfly
+    from mayfly.dns import NoDns
+
+    rendered = yaml.safe_dump_all(
+        [
+            {"kind": "Deployment", "metadata": {"name": "care-backend"}},
+            {"kind": "Deployment", "metadata": {"name": "care-celery"}},
+        ]
+    )
+    state = {"deps": []}
+
+    def dep(name):
+        return NS(metadata=NS(name=name), spec=NS(replicas=1), status=NS(availableReplicas=1, updatedReplicas=1))
+
+    class Kube:
+        async def configmap(self, ns, name):
+            return NS(data={"rendered.yaml": rendered, "kustomization.yaml": ""})
+
+        async def deployments(self, ns):
+            return state["deps"]
+
+        async def pods(self, ns, labels=None):
+            return []
+
+    core = Mayfly(CFG, Kube(), NoDns(CFG.dns, hosts.strategy(CFG.hosts)), CAT)
+    started = datetime.now(UTC)
+    wait = ["care-backend", "care-celery", "care-fe"]  # care-fe isn't rendered (backend-only)
+    assert await core._wait_step("mf-care-x-abcd", wait, started) == (False, None)
+    state["deps"] = [dep("care-backend")]
+    assert await core._wait_step("mf-care-x-abcd", wait, started) == (False, None)
+    state["deps"] = [dep("care-backend"), dep("care-celery")]
+    assert await core._wait_step("mf-care-x-abcd", wait, started) == (True, None)

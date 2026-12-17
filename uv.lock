@@ -764,6 +764,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
+    { name = "dnspython" },
     { name = "fastmcp" },
     { name = "httpx" },
     { name = "itsdangerous" },
@@ -784,6 +785,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=51.0.1" },
+    { name = "dnspython", specifier = ">=2.9.2" },
     { name = "fastmcp", specifier = ">=4.2.10" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
