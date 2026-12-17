@@ -75,6 +75,14 @@ class ComponentStatus(BaseModel):
     problem: str | None = None
 
 
+class DatabaseInfo(BaseModel):
+    """The instance's database on the shared Postgres."""
+
+    golden: str  # template database it's cloned from, and resets to
+    cloned_from_existing: bool  # true: warm start; false: this instance built the golden
+    building: bool  # the golden is still being built
+
+
 class Instance(BaseModel):
     id: str
     namespace: str
@@ -98,6 +106,7 @@ class Instance(BaseModel):
     components_enabled: list[str] = Field(default_factory=list)
     portal_url: str | None = None
     timeline: list[TimelineEntry] = Field(default_factory=list)
+    database: DatabaseInfo | None = None
     # Detail only:
     components: list[ComponentStatus] | None = None
     spec: dict[str, Any] | None = None

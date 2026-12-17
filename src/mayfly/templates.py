@@ -84,12 +84,42 @@ class Step(BaseModel):
     job: str | None = None  # name of a step Job in the rendered output
     wait: list[str] = Field(default_factory=list)  # Deployments that must be Available
     timeout: str | None = None
+    # Builds the golden database: runs (against the build database) only
+    # when no golden exists for this instance's key, and is skipped otherwise.
+    golden: bool = False
 
     @model_validator(mode="after")
     def _one(self):
         if bool(self.job) == bool(self.wait):
             raise ValueError(f"step {self.name}: set exactly one of job or wait")
         return self
+
+
+class GoldenKey(BaseModel):
+    """What decides a golden database's contents. Instances whose key
+    matches share one golden. The golden steps' images and commands are
+    always part of the key."""
+
+    images: list[str] = Field(default_factory=list)  # image slots (digest)
+    components: list[str] = Field(default_factory=list)  # components that change the data
+    env_groups: list[str] = Field(default_factory=list)  # env overrides that count...
+    ignore_env: list[str] = Field(default_factory=list)  # ...except these keys
+
+
+class DatabaseSpec(BaseModel):
+    """The instance gets a database on the shared Postgres.
+
+    Mayfly writes a Secret named `secret` with DATABASE_URL (the instance
+    database) and BUILD_DATABASE_URL (where golden steps write; the same
+    as DATABASE_URL when no build is needed), plus POSTGRES_HOST/PORT/
+    USER/PASSWORD/DB.
+    """
+
+    secret: str
+    golden: GoldenKey = Field(default_factory=GoldenKey)
+    # Rolled after reset_database (e.g. Redis, to flush caches and queues,
+    # and workers that hold connections).
+    reset_restart: list[str] = Field(default_factory=list)
 
 
 class Action(BaseModel):
@@ -135,6 +165,7 @@ class Template(BaseModel):
     # env group -> ConfigMap name in the base that overrides merge into
     env: dict[str, str] = Field(default_factory=dict)
     secrets: list[SecretSpec] = Field(default_factory=list)
+    database: DatabaseSpec | None = None
     pipeline: list[Step] = Field(default_factory=list)
     actions: dict[str, Action] = Field(default_factory=dict)
     logins: list[Login] = Field(default_factory=list)
@@ -191,6 +222,7 @@ class Template(BaseModel):
                 for n, s in self.images.items()
             },
             "env_groups": sorted(self.env),
+            "database": "shared Postgres, cloned from a golden template" if self.database else None,
             "actions": {n: {"title": a.title, "description": a.description} for n, a in self.actions.items()},
         }
 
@@ -213,6 +245,12 @@ def load_template(path: Path) -> Template:
             tpl._profiles[p.name] = p
     if tpl.default_profile and tpl.default_profile not in tpl._profiles:
         raise ValueError(f"{tpl.name}: default_profile {tpl.default_profile} not found")
+    if any(s.golden for s in tpl.pipeline) and not tpl.database:
+        raise ValueError(f"{tpl.name}: golden steps need a `database` section")
+    if tpl.database:
+        unknown = (set(tpl.database.golden.images) - set(tpl.images)) | (set(tpl.database.golden.components) - set(tpl.components))
+        if unknown:
+            raise ValueError(f"{tpl.name}: database.golden names unknown slots/components {sorted(unknown)}")
     return tpl
 
 

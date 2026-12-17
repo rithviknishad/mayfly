@@ -29,8 +29,17 @@ def create_app(cfg: Config | None = None, ctx: Context | None = None, background
 
     async def health(request):
         # Unauthenticated on purpose (kubelet probes, Gatus): reveals nothing
-        # beyond "up".
-        return JSONResponse({"status": "ok", "version": __version__})
+        # beyond "up". ?deep=1 also checks the shared Postgres, for Gatus;
+        # liveness uses the plain form so a Postgres outage never restarts us.
+        body = {"status": "ok", "version": __version__}
+        if request.query_params.get("deep") and ctx.core.pg:
+            try:
+                await ctx.core.pg.ping()
+                body["database"] = "ok"
+            except Exception:
+                body.update(status="degraded", database="unreachable")
+                return JSONResponse(body, status_code=503)
+        return JSONResponse(body)
 
     @contextlib.asynccontextmanager
     async def lifespan(app):

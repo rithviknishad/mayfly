@@ -10,9 +10,10 @@
 name: care
 title: CARE
 description: >-
-  Open Healthcare Network's CARE: Django backend, Celery, Postgres, Redis and
-  the care_fe SPA on one origin. Fresh database per instance, demo fixtures
-  optional, database resets in seconds.
+  Open Healthcare Network's CARE: Django backend, Celery, Redis and the
+  care_fe SPA on one origin, with its own database on Mayfly's shared
+  Postgres, cloned from a migrated and seeded template in seconds. Resets
+  take seconds too.
 default_profile: playwright
 hosts: [app]
 
@@ -56,37 +57,50 @@ env:
 secrets:
   - name: care-secret
     generate:
-      POSTGRES_PASSWORD: { random: hex, length: 24 }
       DJANGO_SECRET_KEY: { random: hex, length: 48 }
       JWKS_BASE64: { jwks: rsa }
-    derive:
-      DATABASE_URL: "postgres://care:${POSTGRES_PASSWORD}@postgres:5432/care"
+
+# The database lives on Mayfly's shared Postgres (Secret care-db). Migrated
+# and seeded databases are kept as golden templates: an instance whose key
+# matches an existing golden is cloned from it in seconds and skips the
+# golden steps; otherwise it runs them against a build database, which then
+# becomes the golden for everyone after it.
+database:
+  secret: care-db
+  golden:
+    images: [backend]
+    components: [fixtures]
+    env_groups: [backend]
+    # Request-time settings that don't change what migrations and fixtures
+    # write, so profiles that differ only in these share a golden.
+    ignore_env:
+      - CORS_ALLOWED_ORIGINS
+      - CORS_ALLOWED_ORIGIN_REGEXES
+      - CSRF_TRUSTED_ORIGINS
+      - DISABLE_RATELIMIT
+      - RATE_LIMIT
+      - DJANGO_DEBUG
+      - JWT_ACCESS_TOKEN_LIFETIME
+      - JWT_REFRESH_TOKEN_LIFETIME
+      - GUNICORN_WORKERS
+      - CONN_MAX_AGE
+  # Redis holds caches and Celery's queue from before the reset; Celery holds
+  # connections to the old database.
+  reset_restart: [redis, care-celery]
 
 pipeline:
   - name: migrate
     title: Migrations
     job: migrate
+    golden: true
   - name: seed
     title: Fixtures
     state: seeding
     job: seed
-  - name: snapshot
-    title: Snapshot for resets
-    state: seeding
-    job: snapshot
-    timeout: 5m
+    golden: true
   - name: serve
     title: App up
     wait: [care-backend, care-celery, care-fe]
-
-actions:
-  reset_database:
-    title: Reset database
-    description: >-
-      Restores the database to the snapshot taken after migrations and
-      fixtures, flushes Redis and restarts Celery. Takes seconds.
-    job: reset-database
-    restart: [care-celery]
 
 logins:
   - { username: admin, password: admin, note: superuser, when: { component: fixtures } }
@@ -106,8 +120,6 @@ component_labels:
   care-backend: api
   care-celery: celery
   care-fe: frontend
-  postgres: postgres
   redis: redis
   migrate: migrate job
   seed: seed job
-  snapshot: snapshot job

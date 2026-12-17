@@ -12,6 +12,7 @@ from .core import Mayfly
 from .hub import Hub
 from .images import Resolver
 from .kube import Kube
+from .pg import Pg
 from .templates import Catalog
 
 
@@ -31,7 +32,10 @@ class Context:
         catalog = Catalog(cfg.templates_dir)
         strategy = hosts.strategy(cfg.hosts)
         dns = dns or dns_mod.provider(cfg.dns, strategy, cfg.secrets.cloudflare_dns_token)
-        core = Mayfly(cfg, kube, dns, catalog, Resolver())
+        pg = None
+        if cfg.database.host and cfg.secrets.postgres_password:
+            pg = Pg(cfg.database, cfg.secrets.postgres_password)
+        core = Mayfly(cfg, kube, dns, catalog, Resolver(), pg=pg)
         return cls(
             cfg=cfg,
             kube=kube,

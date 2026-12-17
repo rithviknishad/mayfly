@@ -116,8 +116,9 @@ def test_care_playwright_render():
     r = _render()
     kinds = {(o["kind"], o["metadata"]["name"].rsplit("-", 1)[0] if o["kind"] == "ConfigMap" else o["metadata"]["name"]) for o in r.objects}
     assert ("Deployment", "care-fe") in kinds and ("Ingress", "care") in kinds
-    assert set(r.steps) == {"migrate", "seed", "snapshot"}
-    assert set(r.actions) == {"reset_database"}
+    assert set(r.steps) == {"migrate", "seed"}
+    assert set(r.actions) == set()
+    assert not any(o["kind"] == "Deployment" and o["metadata"]["name"] == "postgres" for o in r.objects)
     ing = next(o for o in r.objects if o["kind"] == "Ingress")
     assert ing["spec"]["rules"][0]["host"] == "mf-care-test-abcd.rithviknishad.dev"
     cm = next(o for o in r.objects if o["kind"] == "ConfigMap" and o["metadata"]["name"].startswith("care-backend-env"))
@@ -132,9 +133,11 @@ def test_care_playwright_render():
             assert pod["priorityClassName"] == "mayfly-low"
             for c in pod["containers"]:
                 assert "@sha256:" in c["image"] or c["image"].startswith(("postgres:", "redis:"))
-    # The seed and backend Jobs see the hashed ConfigMap name.
+    # The seed and backend Jobs see the hashed ConfigMap name, and golden
+    # steps write to the build database.
     seed = r.steps["seed"]["spec"]["template"]["spec"]["containers"][0]
     assert seed["envFrom"][0]["configMapRef"]["name"] == cm["metadata"]["name"]
+    assert seed["env"][0]["valueFrom"]["secretKeyRef"] == {"name": "care-db", "key": "BUILD_DATABASE_URL"}
 
 
 def test_backend_only_routes_everything_to_api():
@@ -208,7 +211,9 @@ def test_hello_template_renders():
 def test_secret_generation():
     spec = CAT.get("care").secrets[0]
     out = secretgen.generate(spec)
-    assert out["DATABASE_URL"] == f"postgres://care:{out['POSTGRES_PASSWORD']}@postgres:5432/care"
+    assert set(out) == {"DJANGO_SECRET_KEY", "JWKS_BASE64"}  # the database Secret is Mayfly's own
+    derived = secretgen.generate(SecretSpec(name="x", generate={"P": {"random": "hex", "length": 4}}, derive={"URL": "pg://u:${P}@h/d"}))
+    assert derived["URL"] == f"pg://u:{derived['P']}@h/d"
     jwks = json.loads(base64.b64decode(out["JWKS_BASE64"]))
     key = jwks["keys"][0]
     assert key["kty"] == "RSA" and key["alg"] == "RS256" and {"n", "e", "d", "p", "q"} <= set(key)
@@ -318,3 +323,92 @@ async def test_unconfigured_dns_explains_itself():
         await p.ensure("mf-care-a-abcd.rithviknishad.dev", "mf-care-a-abcd")
     await p.delete(None, "mf-care-a-abcd.rithviknishad.dev", "mf-care-a-abcd")  # nothing to delete
     assert await p.owned() == []
+
+
+# --- golden keys -----------------------------------------------------------------
+
+
+def _key(profile, digest=DIGEST, host="mf-care-a-abcd"):
+    from mayfly.core import golden_key
+
+    tpl = CAT.get("care")
+    p = tpl.profile(profile)
+    pinned = {"backend": ("ghcr.io/ohcnetwork/care", digest)}
+    if "backend-only" not in p.components:
+        pinned["frontend"] = ("ghcr.io/rithviknishad/mayfly-care-fe", DIGEST)
+    env = {g: dict(v) for g, v in p.env.items()}
+    r = render(CFG, tpl, Identity(host, host, {"app": f"{host}.rithviknishad.dev"}), p.components, pinned, env, [])
+    return golden_key(tpl, r, pinned, p.components, env)[0]
+
+
+def test_golden_key_is_shared_where_the_data_is_the_same():
+    base = _key("playwright")
+    assert _key("playwright", host="mf-care-other-wxyz") == base  # instance-independent
+    assert _key("playwright-backend") == base  # differs only in request-time settings
+    assert _key("demo") != base  # different fixture-time settings
+    assert _key("empty") != base  # no fixtures
+    assert _key("playwright", digest="sha256:" + "b" * 64) != base  # new backend image
+
+
+def test_golden_and_instance_names():
+    from mayfly import pg
+
+    assert pg.instance_name("mf-care-login-flow-k3x9") == "mf_care_login_flow_k3x9"
+    g = pg.golden_name("care", "0123456789abcdef")
+    assert g == "golden_care_0123456789ab"
+    b = pg.build_name(g)
+    assert pg._droppable(g) and pg._droppable(b) and pg._droppable("mf_care_x_k3x9") and pg._droppable("mf_care_x_k3x9_n")
+    for real in ("postgres", "template0", "template1", "care", "golden", "golden_care", "mf-care-x"):
+        assert not pg._droppable(real), real
+    with pytest.raises(ValueError):
+        pg.instance_name("care")
+
+
+def test_ident_of_round_trips():
+    from mayfly import pg
+
+    ident = "mf-care-login-flow-k3x9"
+    for name in (pg.instance_name(ident), pg.instance_name(ident) + "_n", pg.build_role_name(ident)):
+        assert pg.ident_of(name) == ident
+
+
+async def test_logs_show_every_container_including_failed_init():
+    """A Job whose init container failed: the main container never started,
+    so its logs alone say nothing. get_logs must show the init container."""
+    from types import SimpleNamespace as NS
+
+    from lightkube import ApiError  # noqa: F401  (imported by core)
+
+    from mayfly.core import Mayfly
+    from mayfly.dns import NoDns
+
+    pod = NS(
+        metadata=NS(name="reset-1-abc", creationTimestamp=None, labels={"job-name": "reset-1"}),
+        spec=NS(initContainers=[NS(name="restore")], containers=[NS(name="flush-redis")]),
+        status=NS(
+            initContainerStatuses=[NS(name="restore", state=NS(waiting=None))],
+            containerStatuses=[NS(name="flush-redis", state=NS(waiting=NS(reason="PodInitializing")))],
+        ),
+    )
+
+    class Kube:
+        async def namespace(self, name):
+            return NS(metadata=NS(name=name, labels={}, annotations={}, creationTimestamp=None), status=None)
+
+        async def deployments(self, ns):
+            return []
+
+        async def pods(self, ns, labels=None):
+            return [pod]
+
+        async def jobs(self, ns):
+            return []
+
+        async def logs(self, ns, pod_name, container=None, tail=200):
+            assert container == "restore", container
+            return "psql: error: connection refused\n"
+
+    core = Mayfly(CFG, Kube(), NoDns(CFG.dns, hosts.strategy(CFG.hosts)), CAT)
+    out = await core.logs("mf-care-x-abcd", "reset-1")
+    assert "== restore ==" in out and "connection refused" in out
+    assert "== flush-redis ==\n(not started)" in out

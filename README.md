@@ -60,11 +60,13 @@ mayfly destroy mf-care-login-flow-k3x9
 
 ```
 agents ─┐                    ┌─ ns mf-care-login-flow-k3x9  (expires 18:00Z)
-people ─┼─ mayfly server ────┤    postgres (emptyDir), redis, api, celery, fe, Ingress
+people ─┼─ mayfly server ────┤    redis, api, celery, fe, Ingress
 CLI/CI ─┘  /mcp /v1 /        └─ ns mf-care-demo-p2qd ...
             │
+            ├─ shared Postgres: golden_care_<key> templates + mf_<id> per instance
             ├─ Cloudflare DNS: one proxied CNAME per host -> the tunnel
-            └─ reaper CronJob (every 5 min): DNS record, then namespace
+            ├─ reaper CronJob (every 5 min): DNS record, database, namespace
+            └─ warm CronJob (every 6 h): keeps a golden ready for new images
 ```
 
 - **State lives on the namespace** (labels, annotations, and a `mayfly-spec`
@@ -80,8 +82,13 @@ CLI/CI ─┘  /mcp /v1 /        └─ ns mf-care-demo-p2qd ...
   allowlist, no host access, `automountServiceAccountToken: false`, low
   priority class. Mayfly adds a ResourceQuota, LimitRange and a default-deny
   NetworkPolicy around every instance.
-- **Fresh databases**: after seeding, CARE's DB is copied to a template
-  database; `reset_database` recreates it from that copy in seconds.
+- **Golden databases**: one shared Postgres holds a database + role per
+  instance and "golden" template databases, keyed by what decides their
+  contents (backend image digest, components, build Jobs, fixture-time
+  env). A warm instance is a `CREATE DATABASE … TEMPLATE` away from ready
+  (16 s end to end for CARE, against ~8 minutes cold); the first instance
+  for a new key builds the golden, and the `mayfly-warm` CronJob keeps one
+  ready for the latest images. `reset_database` re-clones from the golden.
 
 ### Safety
 

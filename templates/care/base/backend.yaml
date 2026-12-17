@@ -30,10 +30,14 @@ spec:
           envFrom:
             - configMapRef: { name: care-backend-env }
             - secretRef: { name: care-secret }
+            - secretRef: { name: care-db }
           ports: [{ containerPort: 9000 }]
+          # Generous timeout: Django's first requests are slow while the box
+          # is busy building another instance.
           startupProbe:
             httpGet: { path: /ping/, port: 9000 }
             periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 60
           readinessProbe:
             httpGet: { path: /ping/, port: 9000 }
@@ -68,7 +72,9 @@ spec:
         - name: celery
           image: care-backend
           # Beat reads its schedule from the database, so wait until the
-          # migrate Job is done instead of crash-looping into a long backoff.
+          # database exists and is migrated (a clone of the golden; on a cold
+          # start, after the build is published) instead of crash-looping
+          # into a long backoff.
           command:
             - bash
             - -c
@@ -80,6 +86,7 @@ spec:
           envFrom:
             - configMapRef: { name: care-backend-env }
             - secretRef: { name: care-secret }
+            - secretRef: { name: care-db }
           resources:
             requests: { cpu: 50m, memory: 256Mi }
             limits: { memory: 1Gi }

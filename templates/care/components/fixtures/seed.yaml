@@ -1,8 +1,13 @@
 # care's load_fixtures: facility, patients, admin/admin and the care-* staff
-# users. It needs Faker (a dev dependency, so not in the prod image) and
-# refuses to run unless DEBUG is on (care/fixtures/context.py); both apply to
-# this one process only. Faker's version comes from the image's own Pipfile so
-# it tracks whatever care ref the instance runs.
+# users. A golden step: it fills the build database, so it runs once per
+# golden, not once per instance.
+#
+# It needs Faker (a dev dependency, so not in the prod image) and refuses to
+# run unless DEBUG is on (care/fixtures/context.py); both apply to this one
+# process only. Faker's version comes from the image's own Pipfile so it
+# tracks whatever care ref the instance runs. pip install also gives the
+# network policy time to admit this pod, but it still waits for the database
+# like every Job (see base/jobs.yaml).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -25,10 +30,27 @@ spec:
               set -euo pipefail
               v=$(sed -n 's/^Faker = "==\(.*\)"$/\1/p' Pipfile | head -n1)
               pip install -q --disable-pip-version-check "Faker==${v:-38.2.0}"
+              python - <<'PY'
+              import os, sys, time
+              import psycopg
+              for attempt in range(90):
+                  try:
+                      psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=3).close()
+                      sys.exit(0)
+                  except Exception as e:
+                      print("waiting for the database:", str(e).strip().splitlines()[0], flush=True)
+                      time.sleep(2)
+              sys.exit("the database never became reachable")
+              PY
               DJANGO_DEBUG=true python manage.py load_fixtures
           envFrom:
             - configMapRef: { name: care-backend-env }
             - secretRef: { name: care-secret }
+            - secretRef: { name: care-db }
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: care-db, key: BUILD_DATABASE_URL }
           resources:
             requests: { cpu: 200m, memory: 384Mi }
             limits: { memory: 1Gi }

@@ -11,6 +11,18 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # The shared-Postgres layer (tests/test_pg.py) runs against a real server.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      MAYFLY_TEST_PG: 127.0.0.1:55432
+      MAYFLY_TEST_PG_PASSWORD: ci-only
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

@@ -43,6 +43,26 @@ class DnsConfig(BaseModel):
     api_base: str = "https://api.cloudflare.com/client/v4"
 
 
+class DatabaseConfig(BaseModel):
+    """The shared Postgres (k8s/mayfly/postgres.yaml in systems.nix).
+
+    Unset host = templates that declare a database can't be used.
+    """
+
+    host: str | None = None
+    port: int = 5432
+    admin_user: str = "postgres"
+    namespace: str = "mayfly"  # where the server runs (for the NetworkPolicy)
+    pod_labels: dict[str, str] = Field(default_factory=lambda: {"app": "mayfly-postgres"})
+    keep_goldens: int = 3  # newest per template, always kept
+    golden_max_age_hours: int = 168  # others go once unused this long
+
+
+class WarmTarget(BaseModel):
+    template: str = "care"
+    profile: str | None = None
+
+
 class LimitsConfig(BaseModel):
     default_ttl: str = "2h"
     max_ttl: str = "24h"  # per request and per extension
@@ -110,6 +130,9 @@ class Config(BaseModel):
     quota: QuotaConfig = Field(default_factory=QuotaConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     scheduling: SchedulingConfig = Field(default_factory=SchedulingConfig)
+    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    # What `mayfly-warm` keeps a golden database ready for.
+    warm: list[WarmTarget] = Field(default_factory=list)
     # Repositories a template or a caller may use, checked on every container
     # after rendering. "x/" allows everything under x; otherwise exact repo.
     image_allowlist: list[str] = Field(
@@ -161,6 +184,7 @@ class Secrets(BaseModel):
     session_key: str | None = None
     github_client_id: str | None = None
     github_client_secret: str | None = None
+    postgres_password: str | None = None
 
     @classmethod
     def from_env(cls) -> "Secrets":
@@ -176,6 +200,7 @@ class Secrets(BaseModel):
             session_key=g("MAYFLY_SESSION_KEY"),
             github_client_id=g("GITHUB_CLIENT_ID"),
             github_client_secret=g("GITHUB_CLIENT_SECRET"),
+            postgres_password=g("MAYFLY_PG_PASSWORD"),
         )
 
     def __repr__(self) -> str:  # never let a secret reach a log line

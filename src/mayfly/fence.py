@@ -29,6 +29,20 @@ def objects(cfg: Config, ns: str, ident: str) -> list[dict]:
     q = cfg.quota
     labels = {LABEL_MANAGED: "true", LABEL_INSTANCE: ident}
     sched = cfg.scheduling
+    database_egress = []
+    if cfg.database.host:
+        # The shared Postgres, and nothing else in Mayfly's namespace.
+        database_egress = [
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": cfg.database.namespace}},
+                        "podSelector": {"matchLabels": cfg.database.pod_labels},
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": cfg.database.port}],
+            }
+        ]
     return [
         {
             "apiVersion": "v1",
@@ -90,6 +104,7 @@ def objects(cfg: Config, ns: str, ident: str) -> list[dict]:
                     # The internet (pip, registries, ABDM sandbox), but not the
                     # cluster, the LAN or the tailnet.
                     {"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": sched.blocked_egress_cidrs}}]},
+                    *database_egress,
                 ],
             },
         },

@@ -15,6 +15,7 @@ dependencies = [
     "itsdangerous>=2.2.0",
     "jinja2>=3.1.6",
     "lightkube>=1.0.3",
+    "psycopg[binary]>=3.3.10",
     "pydantic>=2.14.4",
     "pyyaml>=6.0.5",
     "uvicorn>=0.58.0",
@@ -24,6 +25,7 @@ dependencies = [
 mayfly = "mayfly.cli:main"
 mayfly-server = "mayfly.app:main"
 mayfly-reaper = "mayfly.reaper:main"
+mayfly-warm = "mayfly.warm:main"
 
 [build-system]
 requires = ["uv_build>=0.11.19,<0.12.0"]

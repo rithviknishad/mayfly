@@ -1,7 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - postgres.yaml
   - redis.yaml
   - backend.yaml
   - frontend.yaml
@@ -21,15 +20,12 @@ configMapGenerator:
       - 'CSRF_TRUSTED_ORIGINS=["{{origin}}"]'
       - "CURRENT_DOMAIN={{origin}}"
       - "BACKEND_DOMAIN={{origin}}"
-      - POSTGRES_HOST=postgres
-      - POSTGRES_PORT=5432
-      - POSTGRES_USER=care
-      - POSTGRES_DB=care
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
-      # reset_database drops every connection. Per-request connections
-      # (Django's default) recover on the next request; deployment.py
-      # defaults this to 60s of reuse, which would 500 after a reset.
+      # reset_database swaps the database underneath the app. Per-request
+      # connections (Django's default) recover on the next request;
+      # deployment.py defaults this to 60s of reuse, which would 500 after a
+      # reset. The connection itself comes from the care-db Secret.
       - CONN_MAX_AGE=0
       # Nothing leaves an instance: mail and SMS go to the logs.
       - DJANGO_EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend

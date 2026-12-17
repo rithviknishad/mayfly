@@ -1,5 +1,14 @@
 # Jobs Mayfly runs at the right moment instead of applying them at create.
-# The `step` / `action` label says which pipeline step or action owns each.
+# The `step` label says which pipeline step owns each.
+#
+# migrate is a golden step: it runs only when no golden database exists for
+# this instance's key, against the build database (BUILD_DATABASE_URL), which
+# Mayfly then publishes as the golden and clones for the instance.
+#
+# Every Job waits for the database before connecting. On k3s, a new pod's
+# traffic is rejected for its first second or so, until the network-policy
+# controller has added its IP to the allow-lists, so connecting straight
+# away fails with "connection refused" even though Postgres is up.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -20,91 +29,29 @@ spec:
             - -c
             - |
               set -euo pipefail
-              ./wait_for_db.sh
+              python - <<'PY'
+              import os, sys, time
+              import psycopg
+              for attempt in range(90):
+                  try:
+                      psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=3).close()
+                      sys.exit(0)
+                  except Exception as e:
+                      print("waiting for the database:", str(e).strip().splitlines()[0], flush=True)
+                      time.sleep(2)
+              sys.exit("the database never became reachable")
+              PY
               python manage.py migrate --noinput
               python manage.py sync_permissions_roles
               python manage.py sync_valueset
           envFrom:
             - configMapRef: { name: care-backend-env }
             - secretRef: { name: care-secret }
+            - secretRef: { name: care-db }
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: care-db, key: BUILD_DATABASE_URL }
           resources:
             requests: { cpu: 200m, memory: 384Mi }
             limits: { memory: 1Gi }
----
-# Keep a pristine copy of the migrated (and seeded) database as a template
-# database, so reset_database is a fast CREATE DATABASE ... TEMPLATE. Copying
-# needs no open connections to `care`, hence ALLOW_CONNECTIONS false for the
-# moment of the copy. It's always switched back on, even if the copy fails.
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: snapshot
-  labels: { mayfly.rithviknishad.dev/step: snapshot }
-spec:
-  backoffLimit: 2
-  template:
-    metadata:
-      labels: { app: snapshot }
-    spec:
-      restartPolicy: Never
-      containers:
-        - name: snapshot
-          image: postgres:17-alpine
-          command:
-            - sh
-            - -c
-            - |
-              export PGPASSWORD="$POSTGRES_PASSWORD"
-              q() { psql -h postgres -U care -d postgres -v ON_ERROR_STOP=1 "$@"; }
-              q -c "ALTER DATABASE care ALLOW_CONNECTIONS false" \
-                -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'care' AND pid <> pg_backend_pid()" \
-                -c "DROP DATABASE IF EXISTS care_seed" \
-                -c "CREATE DATABASE care_seed TEMPLATE care"
-              rc=$?
-              q -c "ALTER DATABASE care ALLOW_CONNECTIONS true"
-              exit $rc
-          env:
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: care-secret, key: POSTGRES_PASSWORD }
-          resources:
-            requests: { cpu: 50m, memory: 32Mi }
-            limits: { memory: 128Mi }
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: reset-database
-  labels: { mayfly.rithviknishad.dev/action: reset_database }
-spec:
-  backoffLimit: 1
-  template:
-    metadata:
-      labels: { app: reset-database }
-    spec:
-      restartPolicy: Never
-      initContainers:
-        - name: restore
-          image: postgres:17-alpine
-          command:
-            - sh
-            - -c
-            - |
-              export PGPASSWORD="$POSTGRES_PASSWORD"
-              psql -h postgres -U care -d postgres -v ON_ERROR_STOP=1 \
-                -c "DROP DATABASE IF EXISTS care WITH (FORCE)" \
-                -c "CREATE DATABASE care TEMPLATE care_seed"
-          env:
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: care-secret, key: POSTGRES_PASSWORD }
-          resources:
-            requests: { cpu: 50m, memory: 32Mi }
-            limits: { memory: 128Mi }
-      containers:
-        - name: flush-redis
-          image: redis:8-alpine
-          command: [redis-cli, -h, redis, FLUSHALL]
-          resources:
-            requests: { cpu: 10m, memory: 16Mi }
-            limits: { memory: 64Mi }

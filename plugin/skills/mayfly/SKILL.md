@@ -25,14 +25,16 @@ Tools come from the `mayfly` MCP server: `list_templates`, `create_instance`,
 3. **Otherwise create**: `create_instance(name="login-flow", owner=..., profile=..., ttl="2h")`.
    Choose a TTL that covers the task (max 24h). Calling it again with the
    same owner and name returns the same instance, so a retry is safe.
-4. **Wait**: `wait_until_ready(id)`. A cold CARE instance takes a few
-   minutes (migrations, then fixtures). If it returns while still
-   provisioning, call it again. If it failed, read `problems`, `events` and
-   `logs` in the result before anything else.
+4. **Wait**: `wait_until_ready(id)`. Usually ~20 seconds: the database is
+   cloned from a ready-made template. If the backend image is new since the
+   last template was built (`database.cloned_from_existing: false`), this
+   instance builds it: migrations and fixtures take several minutes. If it
+   returns while still provisioning, call it again. If it failed, read
+   `problems`, `events` and `logs` in the result before anything else.
 5. **Use it**: `app_url` is the origin. `logins` lists the fixture users.
-6. **Fresh data per run**: `reset_database(id)` restores the just-seeded
-   database in seconds. Do this before each test run instead of creating
-   another instance.
+6. **Fresh data per run**: `reset_database(id)` swaps in a fresh copy of the
+   seeded database (~15 seconds, including restarting workers). Do this
+   before each test run instead of creating another instance.
 7. **Need more time?** `extend_instance(id, ttl="1h")`.
 8. **Done**: `destroy_instance(id)`. Don't leave it to the reaper if you
    know you're finished: the slot is shared.

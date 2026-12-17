@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import secrets
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -27,16 +28,18 @@ from . import (
     fence,
     hosts,
     images,
+    pg as pgmod,
     secretgen,
 )
 from .config import Config
 from .dns import Provider
-from .errors import Conflict, InvalidSpec, LimitReached, MayflyError, NotFound
+from .errors import Conflict, InvalidSpec, LimitReached, MayflyError, NotFound, Unavailable
 from .kube import Kube, gather_limited
 from .models import (
     Actor,
     ComponentStatus,
     CreateRequest,
+    DatabaseInfo,
     Diagnosis,
     Instance,
     Link,
@@ -64,8 +67,13 @@ A_DNS = f"{ANN}/dns-records"
 A_TIMELINE = f"{ANN}/timeline"
 A_COMPONENTS = f"{ANN}/components"
 A_IMAGES = f"{ANN}/images"
+A_GOLDEN = f"{ANN}/golden"  # the golden database this instance is (or will be) cloned from
+A_BUILD = f"{ANN}/golden-build"  # build database, until the golden is published
+A_GOLDEN_HIT = f"{ANN}/golden-hit"  # "true" when the golden already existed at create
 
 SPEC_CM = "mayfly-spec"
+PUBLISH = "publish"  # engine step after the golden steps of a cold build
+SYSTEM_OWNER = "mayfly:"  # owners like mayfly:warm don't count against caps
 BAD_WAIT = {
     "CrashLoopBackOff",
     "ImagePullBackOff",
@@ -99,12 +107,21 @@ def _j(value) -> str:
 
 
 class Mayfly:
-    def __init__(self, cfg: Config, kube: Kube, dns: Provider, catalog: Catalog, resolver: images.Resolver | None = None):
+    def __init__(
+        self,
+        cfg: Config,
+        kube: Kube,
+        dns: Provider,
+        catalog: Catalog,
+        resolver: images.Resolver | None = None,
+        pg: pgmod.Pg | None = None,
+    ):
         self.cfg = cfg
         self.kube = kube
         self.dns = dns
         self.catalog = catalog
         self.resolver = resolver or images.Resolver()
+        self.pg = pg
         self.strategy = hosts.strategy(cfg.hosts)
         self.wake = asyncio.Event()
         self._create_lock = asyncio.Lock()
@@ -142,8 +159,19 @@ class Mayfly:
                     continue
                 logins.append(Login(username=lg.username, password=lg.password, note=lg.note))
             if idx < len(steps):
-                step_title = next((s.title for s in tpl.pipeline if s.name == steps[idx]), None)
+                step_title = (
+                    "Publish golden database"
+                    if steps[idx] == PUBLISH
+                    else next((s.title for s in tpl.pipeline if s.name == steps[idx]), None)
+                )
         timeline = [TimelineEntry(**t) for t in json.loads(a.get(A_TIMELINE) or "[]")]
+        database = None
+        if a.get(A_GOLDEN):
+            database = DatabaseInfo(
+                golden=a[A_GOLDEN],
+                cloned_from_existing=a.get(A_GOLDEN_HIT) == "true",
+                building=bool(a.get(A_BUILD)),
+            )
         return Instance(
             id=ns.metadata.name,
             namespace=ns.metadata.name,
@@ -167,6 +195,7 @@ class Mayfly:
             components_enabled=comps,
             portal_url=f"{self.cfg.public_url}/i/{ns.metadata.name}",
             timeline=timeline,
+            database=database,
         )
 
     async def list(self, owner: str | None = None, template: str | None = None) -> list[Instance]:
@@ -292,18 +321,26 @@ class Mayfly:
         if not name_slug:
             raise InvalidSpec("The name needs at least one letter or digit.")
 
+        if tpl.database and not self.pg:
+            raise Unavailable(
+                f"Template {tpl.name!r} needs the shared Postgres, which isn't configured.",
+                hint="Set database.host in the Mayfly config and MAYFLY_PG_PASSWORD (systems.nix: just mayfly-deploy).",
+            )
+        system = owner.startswith(SYSTEM_OWNER)
+
         async with self._create_lock:
             live = [i for i in await self.list() if i.state not in ("expired", "destroying")]
             for i in live:
                 if i.owner == owner and i.template == tpl.name and hosts.slugify(i.name) == name_slug:
                     return i  # idempotent retry
-            if len(live) >= self.cfg.limits.max_instances:
+            counted = [i for i in live if not i.owner.startswith(SYSTEM_OWNER)]
+            if not system and len(counted) >= self.cfg.limits.max_instances:
                 raise LimitReached(
                     f"All {self.cfg.limits.max_instances} instance slots are in use.",
                     hint="Destroy one you no longer need (list_instances shows them), or wait for one to expire.",
                 )
             mine = [i for i in live if i.owner == owner]
-            if len(mine) >= self.cfg.limits.max_per_owner:
+            if not system and len(mine) >= self.cfg.limits.max_per_owner:
                 raise LimitReached(
                     f"{owner} already has {len(mine)} instances, the per-owner maximum.",
                     hint="Reuse one (reset_database gives it a fresh DB) or destroy one: " + ", ".join(i.id for i in mine),
@@ -328,11 +365,28 @@ class Mayfly:
             fqdns = self.strategy.hosts(ident, tpl.hosts)
             identity = Identity(id=ident, namespace=ident, hosts=fqdns, scheme=self.cfg.hosts.scheme)
             rendered = await asyncio.to_thread(render, self.cfg, tpl, identity, comps, pinned, env, req.patches)
-            steps = [
-                s.name
-                for s in tpl.pipeline
-                if (s.job and s.name in rendered.steps) or (s.wait and _present(rendered, s.wait))
-            ]
+
+            # Database: clone a golden that already has this key's contents,
+            # or build it (the golden steps run, then `publish`).
+            golden = build = None
+            hit = False
+            key_data: dict = {}
+            if tpl.database:
+                key, key_data = golden_key(tpl, rendered, pinned, comps, env)
+                golden = pgmod.golden_name(tpl.name, key)
+                hit = await self.pg.golden_exists(golden)
+                if not hit:
+                    build = pgmod.build_name(golden)
+            steps = []
+            for s in tpl.pipeline:
+                present = (s.job and s.name in rendered.steps) or (s.wait and _present(rendered, s.wait))
+                if not present or (s.golden and hit):
+                    continue
+                steps.append(s.name)
+            if build:
+                golden_steps = [s.name for s in tpl.pipeline if s.golden and s.name in steps]
+                at = steps.index(golden_steps[-1]) + 1 if golden_steps else 0
+                steps.insert(at, PUBLISH)
 
             created = now()
             expires = created + ttl
@@ -361,8 +415,13 @@ class Mayfly:
                 A_IMAGES: _j(shown),
                 A_TIMELINE: _j(timeline),
             }
+            if golden:
+                annotations[A_GOLDEN] = golden
+                annotations[A_GOLDEN_HIT] = "true" if hit else "false"
+                annotations[A_BUILD] = build or ""
             # Claim first: from here on the reaper owns the namespace, even if
-            # a later step fails.
+            # a later step fails. The database comes after, so a database
+            # without a namespace is always safe to sweep.
             await self.kube.create_namespace(ident, labels, annotations)
 
         try:
@@ -383,6 +442,8 @@ class Mayfly:
                         "stringData": secretgen.generate(spec),
                     }
                 )
+            if tpl.database:
+                await self._setup_database(ns_name=ident, tpl=tpl, golden=golden, build=build, key_data=key_data)
             request_doc = req.model_dump(mode="json")
             request_doc.update({"owner": owner, "components_resolved": comps, "params_resolved": params, "ttl": durations.canonical(ttl)})
             await self.kube.apply(
@@ -405,6 +466,46 @@ class Mayfly:
             await self._set(ident, state="failed", message=f"Create failed: {msg}")
         self.wake.set()
         return await self.get(ident)
+
+    async def _setup_database(self, ns_name: str, tpl: Template, golden: str, build: str | None, key_data: dict) -> None:
+        """Role, connection Secret, and the database itself (warm: a clone;
+        cold: an empty build database the golden steps fill)."""
+        role = pgmod.instance_name(ns_name)
+        password = secrets.token_hex(24)
+        await self.pg.ensure_role(role, password)
+        url = self.pg.url(role, password, role)
+        build_url = url
+        if build:
+            # Golden steps run as a separate role that never owns a database
+            # (see pg.build_role_name).
+            build_role, build_password = pgmod.build_role_name(ns_name), secrets.token_hex(24)
+            await self.pg.ensure_role(build_role, build_password)
+            build_url = self.pg.url(build_role, build_password, build)
+        await self.kube.create_if_missing(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": tpl.database.secret, "namespace": ns_name, "labels": {LABEL_MANAGED: "true"}},
+                "type": "Opaque",
+                "stringData": {
+                    "DATABASE_URL": url,
+                    "BUILD_DATABASE_URL": build_url,
+                    "POSTGRES_HOST": self.cfg.database.host,
+                    "POSTGRES_PORT": str(self.cfg.database.port),
+                    "POSTGRES_USER": role,
+                    "POSTGRES_PASSWORD": password,
+                    "POSTGRES_DB": role,
+                },
+            }
+        )
+        ns = await self.kube.namespace(ns_name)
+        if build:
+            await self.pg.prepare_build(build, pgmod.build_role_name(ns_name), {**key_data, "golden": golden, "instance": ns_name})
+            entry = ("database", f"Building golden database {golden}")
+        else:
+            secs = await self.pg.clone(golden, role, role)
+            entry = ("database", f"Database cloned from {golden} in {secs:.1f}s")
+        await self._set(ns_name, **{A_TIMELINE: await self._timeline(ns, *entry)})
 
     async def _retry_forbidden(self, fn, *args):
         # A fresh RoleBinding can take a moment to reach the authorizer cache.
@@ -450,6 +551,23 @@ class Mayfly:
                 await self._set(ident, state="ready", message=None, **{A_TIMELINE: await self._timeline(ns, "ready", "Ready")})
                 return
             name = steps[idx]
+            if name == PUBLISH:
+                try:
+                    title = await self._publish(ns)
+                except Exception as e:
+                    log.exception("publish %s", ident)
+                    msg = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+                    await self._set(ident, state="failed", message=f"Publishing the golden database failed: {msg}")
+                    return
+                extra = {
+                    A_STEP_INDEX: str(idx + 1),
+                    A_STEP_STARTED: iso(now()),
+                    A_BUILD: "",
+                    A_TIMELINE: await self._timeline(ns, PUBLISH, title),
+                }
+                await self._set(ident, state=_state_for(tpl, steps, idx + 1), message=None, **extra)
+                self.wake.set()
+                return
             step = next((s for s in tpl.pipeline if s.name == name), None) if tpl else None
             if step is None:
                 await self._set(ident, state="failed", message=f"Template no longer defines step {name!r}.")
@@ -483,6 +601,21 @@ class Mayfly:
         except Exception:
             log.exception("reconcile %s", ident)
 
+    async def _publish(self, ns) -> str:
+        """Golden steps are done: the build becomes the golden (unless another
+        instance published the same key first), then this instance gets its
+        own clone."""
+        ident = ns.metadata.name
+        a = ns.metadata.annotations or {}
+        golden, build = a[A_GOLDEN], a.get(A_BUILD) or ""
+        role = pgmod.instance_name(ident)
+        won = False
+        if build:
+            won = await self.pg.publish(build, golden, pgmod.build_role_name(ident))
+        secs = await self.pg.clone(golden, role, role)
+        how = "Published" if won else "Reused"
+        return f"{how} golden database {golden}; cloned in {secs:.1f}s"
+
     async def _rendered(self, ident: str) -> Rendered:
         cm = await self.kube.configmap(ident, SPEC_CM)
         if not cm or not cm.data:
@@ -502,13 +635,12 @@ class Mayfly:
         if job.status and (job.status.succeeded or 0) > 0:
             return True, None
         if _job_failed(job):
-            pods = await self.kube.pods(ident, labels={"job-name": name})
             tail = ""
-            if pods:
-                try:
-                    tail = (await self.kube.logs(ident, pods[-1].metadata.name, tail=5)).strip().splitlines()[-1]
-                except Exception:
-                    pass
+            try:
+                lines = [ln for ln in (await self.logs(ident, name, tail=8)).splitlines() if ln.strip() and not ln.startswith("== ")]
+                tail = lines[-1].strip() if lines else ""
+            except Exception:
+                pass
             return False, f"Job {name} failed." + (f" Last log line: {tail}" if tail else "")
         pods = await self.kube.pods(ident, labels={"job-name": name})
         for p, msg in _pod_problems(pods):
@@ -568,6 +700,8 @@ class Mayfly:
         if inst.state not in ("ready", "failed"):
             raise Conflict(f"{ident} is {inst.state}; wait until it's ready.", hint="wait_until_ready blocks until then.")
         tpl = self.catalog.get(inst.template)
+        if action == "reset_database" and tpl.database:
+            return await self._reset_database(ns, inst, tpl, actor, timeout)
         if action not in tpl.actions:
             raise InvalidSpec(
                 f"Template {tpl.name!r} has no action {action!r}.",
@@ -603,12 +737,41 @@ class Mayfly:
         await self._set(ident, **{A_TIMELINE: await self._timeline(ns, action, f"{spec.title or action} ({actor.id})")})
         return await self.get(ident)
 
+    async def _reset_database(self, ns, inst: Instance, tpl: Template, actor: Actor, timeout: float) -> Instance:
+        """Swap in a fresh clone of the instance's golden, then roll whatever
+        caches state (Redis, workers holding connections)."""
+        ident = inst.id
+        a = ns.metadata.annotations or {}
+        golden = a.get(A_GOLDEN)
+        if not golden or a.get(A_BUILD):
+            raise Conflict(
+                f"{ident} has no golden database to reset to yet.",
+                hint="Its database is still being built, or the build failed; destroy and recreate it.",
+            )
+        role = pgmod.instance_name(ident)
+        secs = await self.pg.reset(golden, role, role)
+        deadline = time.monotonic() + timeout
+        for dep in tpl.database.reset_restart:
+            await self.kube.restart(ident, dep)
+        while tpl.database.reset_restart and time.monotonic() < deadline:
+            deps = {d.metadata.name: d for d in await self.kube.deployments(ident)}
+            if all(_rolled(deps.get(n)) for n in tpl.database.reset_restart):
+                break
+            await asyncio.sleep(2)
+        await self._set(ident, **{A_TIMELINE: await self._timeline(ns, "reset_database", f"Database reset from {golden} in {secs:.1f}s ({actor.id})")})
+        return await self.get(ident)
+
     async def destroy(self, ident: str, actor: Actor | None = None) -> Instance:
         ns = await self._ns(ident)
         inst = self._from_ns(ns)
         if inst.state != "destroying":
             await self._set(ident, state="destroying", message=f"Destroyed by {actor.id if actor else 'the reaper'}.")
         await self._delete_dns(ns)
+        if self.pg and (ns.metadata.annotations or {}).get(A_GOLDEN):
+            try:
+                await self.pg.drop_instance(ident)
+            except Exception:  # the reaper's sweep retries; don't keep the namespace alive for it
+                log.exception("drop database for %s", ident)
         await self.kube.delete_namespace(ident)
         inst.state = "destroying"
         return inst
@@ -621,11 +784,14 @@ class Mayfly:
             await self.dns.delete(records.get(fqdn), fqdn, ident)
 
     async def reap(self, everything: bool = False) -> dict:
-        """Delete expired instances, then sweep DNS records nobody owns."""
+        """Delete expired instances, then sweep DNS records and databases
+        nobody owns, and goldens nobody needs."""
         reaped, kept = [], 0
         names = set()
+        goldens: dict[str, str | None] = {}
         for ns in await self.kube.managed_namespaces():
             names.add(ns.metadata.name)
+            goldens[ns.metadata.name] = (ns.metadata.annotations or {}).get(A_GOLDEN)
             if ns.status and ns.status.phase == "Terminating":
                 continue
             a = ns.metadata.annotations or {}
@@ -649,7 +815,42 @@ class Mayfly:
                     swept.append(rec.name)
                 except Exception:
                     log.exception("sweep %s", rec.name)
-        return {"reaped": reaped, "kept": kept, "dns_swept": swept}
+        report = {"reaped": reaped, "kept": kept, "dns_swept": swept}
+        if self.pg:
+            live = {n: g for n, g in goldens.items() if n not in reaped}
+
+            async def is_live(ident: str) -> bool:
+                return bool(ident) and await self.kube.namespace(ident) is not None
+
+            try:
+                report["db"] = await self.pg.sweep(live, is_live)
+            except Exception as e:
+                log.exception("database sweep")
+                report["db_error"] = str(e)
+        return report
+
+    async def warm(self) -> list[dict]:
+        """Make sure a golden exists for each configured target, by creating
+        an instance (which builds the golden if it's missing, and pulls the
+        images onto the node) and destroying it once it's ready."""
+        out = []
+        actor = Actor(kind="token", name="mayfly-warm")
+        for target in self.cfg.warm:
+            req = CreateRequest(
+                template=target.template,
+                name=f"warm {target.profile or 'default'}",
+                profile=target.profile,
+                owner=f"{SYSTEM_OWNER}warm",
+                ttl="1h",
+            )
+            try:
+                inst = await self.create(req, actor)
+                d = await self.wait(inst.id, timeout=1800)
+                out.append({"instance": inst.id, "state": d.instance.state, "database": d.instance.database.model_dump() if d.instance.database else None, "problems": d.problems})
+                await self.destroy(inst.id, actor)
+            except MayflyError as e:
+                out.append({"target": target.model_dump(), "error": str(e)})
+        return out
 
     # --- looking inside ---------------------------------------------------------
 
@@ -674,10 +875,25 @@ class Mayfly:
             names = sorted(deps) + sorted(j.metadata.name for j in await self.kube.jobs(ident))
             raise NotFound(f"No pods for {component!r} in {ident}.", hint="Components: " + ", ".join(names))
         pod = sorted(pods, key=lambda p: p.metadata.creationTimestamp or now())[-1]
-        try:
-            return await self.kube.logs(ident, pod.metadata.name, tail=tail)
-        except ApiError as e:
-            return f"(no logs yet: {e.status.message})"
+        # Every container, init containers first: a failed init container is
+        # usually the one with the answer, and the main container then never
+        # starts.
+        specs = [(c.name, True) for c in (pod.spec.initContainers or [])] + [(c.name, False) for c in pod.spec.containers]
+        statuses = {s.name: s for s in (pod.status.initContainerStatuses or []) + (pod.status.containerStatuses or [])} if pod.status else {}
+        parts = []
+        for name, _init in specs:
+            st = statuses.get(name)
+            waiting = st.state.waiting if st and st.state else None
+            if waiting and waiting.reason in ("PodInitializing", "ContainerCreating"):
+                parts.append((name, "(not started)"))
+                continue
+            try:
+                parts.append((name, await self.kube.logs(ident, pod.metadata.name, container=name, tail=tail)))
+            except ApiError as e:
+                parts.append((name, f"(no logs: {e.status.message})"))
+        if len(parts) == 1:
+            return parts[0][1]
+        return "\n".join(f"== {name} ==\n{text.rstrip()}" for name, text in parts) + "\n"
 
     async def diagnose(self, ident: str, log_lines: int = 40) -> Diagnosis:
         inst = await self.get(ident, detail=True)
@@ -728,6 +944,33 @@ class Mayfly:
 
 
 # --- helpers --------------------------------------------------------------------
+
+
+def golden_key(tpl: Template, rendered: Rendered, pinned: dict, comps: list[str], env: dict) -> tuple[str, dict]:
+    """Everything that decides what the golden steps put in the database.
+
+    The steps' images (digests) and commands always count, so a change to a
+    seed script or a new backend image means a new golden. Env and
+    components count where the template says they do. Values are taken
+    before host substitution, so the key doesn't depend on the instance.
+    """
+    g = tpl.database.golden
+    jobs = {}
+    for s in tpl.pipeline:
+        if s.golden and s.job and s.name in rendered.steps:
+            pod = rendered.steps[s.name]["spec"]["template"]["spec"]
+            jobs[s.name] = [
+                {"image": c.get("image"), "command": c.get("command"), "args": c.get("args")}
+                for c in (pod.get("initContainers") or []) + (pod.get("containers") or [])
+            ]
+    data = {
+        "template": tpl.name,
+        "images": {slot: pinned[slot][1] for slot in g.images if slot in pinned},
+        "components": sorted(c for c in comps if c in g.components),
+        "env": {grp: {k: v for k, v in sorted(env.get(grp, {}).items()) if k not in g.ignore_env} for grp in g.env_groups},
+        "jobs": jobs,
+    }
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest(), data
 
 
 def _present(rendered: Rendered, names: list[str]) -> bool:
