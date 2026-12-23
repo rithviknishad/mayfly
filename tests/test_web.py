@@ -19,7 +19,7 @@ from mayfly import web
 from mayfly.auth import TokenInfo
 from mayfly.config import AuthConfig, Config
 from mayfly.errors import InvalidSpec, NotFound
-from mayfly.models import ComponentStatus, Diagnosis, Instance, Link, Login, TimelineEntry
+from mayfly.models import AuditEvent, ComponentStatus, Diagnosis, Instance, Link, Login, TimelineEntry
 from mayfly.templates import Catalog
 
 
@@ -114,8 +114,71 @@ class FakeTokens:
     async def list(self):
         return list(self.items)
 
-    async def revoke(self, tid):
+    async def revoke(self, tid, actor):
+        self.revoked_by = actor
         self.items = [t for t in self.items if t.id != tid]
+
+
+def _ev(id, action, instance=None, actor="github:rithviknishad", ok=True, minutes_ago=0, **kw):
+    return AuditEvent(
+        id=id,
+        at=datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=minutes_ago),
+        actor=actor,
+        action=action,
+        instance=instance,
+        ok=ok,
+        **kw,
+    )
+
+
+GONE = "mf-care-old-run-z9z9"
+
+
+class FakeAudit:
+    enabled = True
+
+    def __init__(self):
+        self.queries = []
+        self.events = [
+            _ev(1, "create", GONE, actor="token:ci runner", via="mcp", token_id="abcd1234", token_creator="github:rithviknishad",
+                owner="care_fe@feat/x", minutes_ago=90, template="care",
+                detail={"request": {"template": "care", "name": "old-run", "profile": "playwright"}, "profile": "playwright", "ttl": "1h"}),
+            _ev(2, "extend", GONE, via="portal", minutes_ago=60, detail={"ttl": "2h", "expires_at": "2026-12-23T18:00:00Z"}),
+            _ev(3, "create", None, actor="token:ci runner", via="mcp", token_creator="github:rithviknishad", ok=False, minutes_ago=50,
+                message="All 16 instance slots are in use."),
+            _ev(4, "destroy", GONE, actor="mayfly:reaper", via="reaper", minutes_ago=5, detail={
+                "reason": "expired",
+                "final": {
+                    "name": "old-run", "template": "care", "profile": "playwright", "owner": "care_fe@feat/x",
+                    "created_by": "token:ci runner", "created_at": "2026-12-23T10:00:00Z", "state": "ready",
+                    "timeline": [{"step": "created", "title": "Namespace and DNS", "at": "2026-12-23T10:00:00Z"},
+                                 {"step": "ready", "title": "Ready", "at": "2026-12-23T10:01:00Z"}],
+                    "request": {"template": "care", "name": "old-run", "profile": "playwright", "env": {"backend": {"FOO": "bar"}}},
+                },
+            }),
+            _ev(5, "reset_database", "mf-care-login-flow-k3x9", via="portal", minutes_ago=1),
+        ]
+
+    async def query(self, *, who=None, instance=None, action=None, via=None, failed=False, before=None, limit=100, oldest_first=False):
+        self.queries.append(dict(who=who, instance=instance, action=action, via=via, failed=failed, before=before, limit=limit))
+        out = [
+            e for e in self.events
+            if (not who or who in (e.actor, e.token_creator))
+            and (not instance or e.instance == instance)
+            and (not action or e.action == action)
+            and (not via or e.via == via)
+            and (not failed or not e.ok)
+            and (not before or e.id < before)
+        ]
+        out.sort(key=lambda e: e.id, reverse=not oldest_first)
+        return out[:limit]
+
+    async def facets(self):
+        return {
+            "who": sorted({e.actor for e in self.events} | {e.token_creator for e in self.events if e.token_creator}),
+            "action": sorted({e.action for e in self.events}),
+            "via": sorted({e.via for e in self.events if e.via}),
+        }
 
 
 class FakeGitHub:
@@ -147,6 +210,7 @@ def make(dev_login=None):
         github=FakeGitHub(),
         hub=FakeHub(),
         catalog=Catalog(cfg.templates_dir),
+        audit=FakeAudit(),
     )
     app = Starlette(routes=web.routes(ctx), middleware=[Middleware(SessionMiddleware, secret_key="test")])
     return TestClient(app, follow_redirects=False), ctx
@@ -294,6 +358,7 @@ def test_create_redirects_to_instance_and_shows_errors():
     req, actor = ctx.core.created[-1]
     assert req.name == "login-flow" and req.profile == "playwright" and req.ttl == "1h"
     assert req.components == {} and req.owner is None and actor.id == "github:rithviknishad"
+    assert actor.via == "portal"
     page = client.get(r.headers["location"])
     assert page.status_code == 200 and "Created login-flow" in page.text
 
@@ -333,6 +398,7 @@ def test_token_is_shown_once():
     assert "avocado agents" in again.text and "SECRETSECRET" not in again.text
     r = client.post("/tokens/abcd1234/revoke", data={"csrf": token})
     assert r.status_code == 303 and ctx.tokens.items == []
+    assert ctx.tokens.revoked_by.id == "github:rithviknishad" and ctx.tokens.revoked_by.via == "portal"
 
 
 def test_security_headers_and_static():
@@ -360,3 +426,79 @@ def test_next_must_be_local(nxt):
     client, _ = make(dev_login="dev-person")
     r = client.get(f"/auth/dev?next={nxt}")
     assert r.headers["location"] == "/instances"
+
+
+def test_history_needs_sign_in_and_lists_everything():
+    client, ctx = make()
+    assert client.get("/history").status_code == 303
+    sign_in(client)
+    r = client.get("/history")
+    assert r.status_code == 200 and "<title>History · Mayfly</title>" in r.text
+    assert 'href="/history" aria-current="page"' in r.text
+    # Newest first, with who, which door, and the token's minter.
+    assert r.text.index('id="ev-5"') < r.text.index('id="ev-1"')
+    assert "token:ci runner" in r.text and "token minted by" in r.text and "via mcp" in r.text
+    assert "All 16 instance slots are in use." in r.text  # refused requests are history too
+    assert "expired" in r.text and "mayfly:reaper" in r.text
+    assert "+2h, until" in r.text
+    assert f'href="/i/{GONE}"' in r.text
+
+
+def test_history_filters_reach_the_query():
+    client, ctx = make()
+    sign_in(client)
+    r = client.get("/history?who=github%3Arithviknishad&action=create&failed=1")
+    assert r.status_code == 200
+    q = ctx.audit.queries[-1]
+    assert (q["who"], q["action"], q["failed"], q["via"]) == ("github:rithviknishad", "create", True, None)
+    # A person's filter includes what their tokens did.
+    assert "All 16 instance slots are in use." in r.text and 'id="ev-5"' not in r.text
+    assert '<option value="github:rithviknishad" selected>' in r.text
+    r = client.get("/history?instance=mf-care-nothing-0000")
+    assert "Nothing matches" in r.text
+    client.get("/history?before=4")
+    assert ctx.audit.queries[-1]["before"] == 4
+
+
+def test_history_pages_older():
+    from mayfly.audit import PAGE
+
+    client, ctx = make()
+    sign_in(client)
+    ctx.audit.events = [_ev(i, "extend", "mf-care-a-aaaa", detail={"ttl": "1h"}) for i in range(1, PAGE + 6)]
+    r = client.get("/history?action=extend")
+    assert f'id="ev-{PAGE + 5}"' in r.text and 'id="ev-5"' not in r.text
+    assert "Older →" in r.text and "/history?action=extend&amp;before=6" in r.text
+    r = client.get("/history?action=extend&before=6")
+    assert 'id="ev-5"' in r.text and "← Newest" in r.text and "Older →" not in r.text
+
+
+def test_history_without_the_audit_database():
+    client, ctx = make()
+    sign_in(client)
+    ctx.audit.enabled = False
+    assert "configured here (database.host)" in client.get("/history").text
+
+
+def test_gone_instance_shows_what_was_recorded():
+    client, _ = make()
+    sign_in(client)
+    r = client.get(f"/i/{GONE}")
+    assert r.status_code == 404 and "This instance is gone" in r.text
+    assert "<title>old-run · Mayfly</title>" in r.text
+    assert "care_fe@feat/x" in r.text and "token:ci runner" in r.text
+    assert "mayfly:reaper (expired)" in r.text
+    assert "Timeline when it ended" in r.text and "Namespace and DNS" in r.text
+    assert "FOO: bar" in r.text  # the request it was created with
+    assert "See its history" not in r.text  # no link to itself
+    # Unknown ids still render the plain gone page.
+    r = client.get("/i/mf-care-nope-0000")
+    assert r.status_code == 404 and "This instance is gone" in r.text and "Timeline when it ended" not in r.text
+
+
+def test_live_instance_page_has_its_history():
+    client, _ = make()
+    sign_in(client)
+    html = client.get("/i/mf-care-login-flow-k3x9").text
+    assert 'id="history-h"' in html and "reset_database" in html
+    assert "/history?instance=mf-care-login-flow-k3x9" in html

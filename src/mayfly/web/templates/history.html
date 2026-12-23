@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% from "_events.html" import events_table %}
+{% block title %}History{% endblock %}
+{% block main %}
+<div class="titlebar">
+  <div>
+    <h1 class="h">History</h1>
+    <p class="sub">Every change anyone asked Mayfly for, newest first: who, through which door, and how it went. Refused and failed requests are here too. Nothing is ever deleted.</p>
+  </div>
+  <div class="actions">
+    <nav class="seg" aria-label="Show">
+      <a href="/history" aria-current="{{ 'true' if not filtered else 'false' }}">Everything</a>
+      <a href="/history?who={{ me|urlencode }}" aria-current="{{ 'true' if filters.who == me and not filters.action and not filters.via and not filters.instance and not failed else 'false' }}">Mine</a>
+      <a href="/history?failed=1" aria-current="{{ 'true' if failed and not filters.who and not filters.action and not filters.via and not filters.instance else 'false' }}">Failed</a>
+    </nav>
+  </div>
+</div>
+
+<form class="card filters" method="get" action="/history" aria-label="Filter the history">
+  <div class="filter-row">
+    <label class="fld">
+      <span class="lbl">Who</span>
+      <select name="who" class="mono">
+        <option value="">Anyone</option>
+        {% for w in facets.who %}<option value="{{ w }}"{% if w == filters.who %} selected{% endif %}>{{ w }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="fld">
+      <span class="lbl">What</span>
+      <select name="action" class="mono">
+        <option value="">Any change</option>
+        {% for a in facets.action %}<option value="{{ a }}"{% if a == filters.action %} selected{% endif %}>{{ a }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="fld">
+      <span class="lbl">Via</span>
+      <select name="via" class="mono">
+        <option value="">Anywhere</option>
+        {% for v in facets.via %}<option value="{{ v }}"{% if v == filters.via %} selected{% endif %}>{{ v }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="fld">
+      <span class="lbl">Instance</span>
+      <input type="search" name="instance" class="mono" value="{{ filters.instance }}" placeholder="mf-care-login-flow-k3x9" autocomplete="off" spellcheck="false">
+    </label>
+  </div>
+  <div class="foot-row">
+    <label class="check"><input type="checkbox" name="failed" value="1"{% if failed %} checked{% endif %}> Failed or refused only</label>
+    <span class="spacer"></span>
+    {% if filtered %}<a href="/history">Clear filters</a>{% endif %}
+    <button type="submit" class="btn primary small">Filter</button>
+  </div>
+  <p class="hint">Picking a person also shows what their tokens did: an agent's change lists the token's name and who minted it.</p>
+</form>
+
+{% if error %}
+<div class="flash"><div class="msg error">{{ error }}</div></div>
+{% elif events %}
+{{ events_table(events) }}
+{% if older or newest %}
+<nav class="pager" aria-label="Pages">
+  {% if newest %}<a href="{{ newest }}">← Newest</a>{% endif %}
+  {% if older %}<a href="{{ older }}">Older →</a>{% endif %}
+</nav>
+{% endif %}
+{% else %}
+<div class="empty">
+  {% if filtered %}
+  <b>Nothing matches</b>
+  <p>No recorded change fits these filters. <a href="/history">Show everything</a></p>
+  {% else %}
+  <b>No history yet</b>
+  <p>Creating, extending, resetting or destroying an instance, and minting or revoking a token, shows up here.</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

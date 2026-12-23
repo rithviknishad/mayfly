@@ -21,6 +21,7 @@
     <nav class="nav" aria-label="Main">
       <a href="/instances"{% if path.startswith('/instances') or path.startswith('/i/') %} aria-current="page"{% endif %}>Instances</a>
       <a href="/new"{% if path.startswith('/new') %} aria-current="page"{% endif %}>New instance</a>
+      <a href="/history"{% if path.startswith('/history') %} aria-current="page"{% endif %}>History</a>
       <a href="/templates"{% if path.startswith('/templates') %} aria-current="page"{% endif %}>Templates</a>
       <a href="/tokens"{% if path.startswith('/tokens') %} aria-current="page"{% endif %}>Tokens</a>
     </nav>

@@ -1,6 +1,57 @@
 {% extends "base.html" %}
-{% block title %}Gone{% endblock %}
+{% from "_events.html" import events_table %}
+{% block title %}{{ final.name or ident }}{% endblock %}
 {% block main %}
-<div class="titlebar"><div><h1 class="h">{{ ident }}</h1></div></div>
+<div class="titlebar">
+  <div>
+    <h1 class="h">{{ final.name or ident }}</h1>
+    <code class="host">{{ ident }}</code>
+  </div>
+  {% if events %}
+  <div class="actions"><a class="btn" href="/history?instance={{ ident|urlencode }}">Open in History</a></div>
+  {% endif %}
+</div>
 {% include "_gone.html" %}
+
+{% if history_error %}
+<div class="flash"><div class="msg error">{{ history_error }}</div></div>
+{% endif %}
+
+{% if events %}
+<section class="gone-record" aria-label="What was recorded about it">
+  <div class="metas">
+    {% if final.owner or (created and created.owner) %}<span><span class="k">owner</span>{{ final.owner or created.owner }}</span>{% endif %}
+    {% if final.created_by or created %}<span><span class="k">created by</span>{{ final.created_by or created.actor }}</span>{% endif %}
+    {% if final.template %}<span><span class="k">profile</span>{{ final.template }} / {{ final.profile or "custom" }}</span>{% endif %}
+    {% if final.created_at or created %}<span><span class="k">created</span>{{ (final.created_at or created.at)|stamp }} UTC</span>{% endif %}
+    {% if ended %}<span><span class="k">ended</span>{{ ended.at|stamp }} UTC · {{ ended.actor }}{% if ended.detail.reason %} ({{ ended.detail.reason }}){% endif %}</span>{% endif %}
+  </div>
+
+  {% if final.timeline or request_yaml %}
+  <div class="split">
+    {% if final.timeline %}
+    <div class="card">
+      <h5>Timeline when it ended</h5>
+      <ul class="li">
+        {% for t in final.timeline %}
+        <li><span>{{ t.title }}</span><span class="r">{{ t.at|stamp }}</span></li>
+        {% endfor %}
+      </ul>
+      {% if final.state == "failed" and final.message %}<p class="err">{{ final.message }}</p>{% endif %}
+    </div>
+    {% endif %}
+    {% if request_yaml %}
+    <div class="card">
+      <h5>Request</h5>
+      <div class="copyrow"><button type="button" class="btn small" data-copy="#spec-yaml">Copy</button></div>
+      <pre class="code" id="spec-yaml">{{ request_yaml }}</pre>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <h2 class="section-h">History</h2>
+  {{ events_table(events, show_instance=False) }}
+</section>
+{% endif %}
 {% endblock %}

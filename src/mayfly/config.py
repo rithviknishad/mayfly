@@ -56,6 +56,9 @@ class DatabaseConfig(BaseModel):
     pod_labels: dict[str, str] = Field(default_factory=lambda: {"app": "mayfly-postgres"})
     keep_goldens: int = 3  # newest per template, always kept
     golden_max_age_hours: int = 168  # others go once unused this long
+    # Mayfly's own database on the same server, holding the audit log. Not a
+    # name the sweep or `_droppable` ever matches, and never pruned.
+    audit_db: str = "mayfly"
 
 
 class WarmTarget(BaseModel):

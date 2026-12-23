@@ -7,6 +7,7 @@ import pytest
 
 from mayfly.auth import TokenStore, allowed_login, bearer
 from mayfly.config import Config
+from mayfly.errors import InvalidSpec
 from mayfly.models import Actor
 
 
@@ -32,9 +33,9 @@ class FakeKube:
 
 
 @pytest.fixture
-def store(monkeypatch):
+def store(monkeypatch, recorder):
     monkeypatch.setenv("MAYFLY_BOOTSTRAP_TOKEN", "boot-" + "x" * 30)
-    return TokenStore(Config(), FakeKube())
+    return TokenStore(Config(), FakeKube(), recorder)
 
 
 async def test_bootstrap_and_personal_tokens(store):
@@ -49,8 +50,27 @@ async def test_bootstrap_and_personal_tokens(store):
     # Only the hash is stored.
     stored = next(iter(store.kube.secrets.values())).data["sha256"]
     assert token not in base64.b64decode(stored).decode()
-    await store.revoke(info.id)
+    await store.revoke(info.id, Actor(kind="github", name="rithviknishad", via="portal"))
     assert await store.verify(token) is None
+
+
+async def test_token_actor_names_its_minter_and_both_ends_are_audited(store, recorder):
+    me = Actor(kind="github", name="rithviknishad", via="portal")
+    token, info = await store.create("ci runner", me)
+    agent = await store.verify(token)
+    # Who is behind an agent's request, even after the token is revoked.
+    assert agent.id == "token:ci runner"
+    assert (agent.token_id, agent.token_creator) == (info.id, "github:rithviknishad")
+    await store.revoke(info.id, me)
+    with pytest.raises(InvalidSpec):
+        await store.create("bad\nname", me)
+    made, revoked, refused = recorder.events
+    assert (made.action, made.actor, made.via, made.ok) == ("token.create", "github:rithviknishad", "portal", True)
+    assert made.detail["name"] == "ci runner" and made.detail["token_id"] == info.id
+    assert token not in str(made.model_dump())  # never the token itself
+    assert revoked.action == "token.revoke" and revoked.detail["name"] == "ci runner"
+    assert revoked.detail["created_by"] == "github:rithviknishad"
+    assert refused.action == "token.create" and not refused.ok and "Token names" in refused.message
 
 
 def test_allowlist_and_bearer():

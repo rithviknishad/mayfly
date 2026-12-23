@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros.html" import destroy_confirm %}
+{% from "_events.html" import events_table %}
 {% block title %}{{ inst.name }}{% endblock %}
 {% block main %}
 <div class="titlebar">
@@ -53,4 +54,18 @@
   <pre class="code" id="spec-yaml">{{ spec_yaml }}</pre>
 </details>
 {% endif %}
+
+<section class="instance-history" aria-labelledby="history-h">
+  <div class="titlebar">
+    <h2 class="section-h" id="history-h">History</h2>
+    <a href="/history?instance={{ inst.id|urlencode }}">Open in History</a>
+  </div>
+  {% if history_error %}
+  <div class="flash"><div class="msg error">{{ history_error }}</div></div>
+  {% elif events %}
+  {{ events_table(events, show_instance=False) }}
+  {% else %}
+  <p class="hint">Nothing recorded yet. Instances created before the audit log existed only show what happened since.</p>
+  {% endif %}
+</section>
 {% endblock %}

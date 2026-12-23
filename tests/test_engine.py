@@ -452,3 +452,116 @@ async def test_wait_step_is_never_done_by_absence():
     assert await core._wait_step("mf-care-x-abcd", wait, started) == (False, None)
     state["deps"] = [dep("care-backend"), dep("care-celery")]
     assert await core._wait_step("mf-care-x-abcd", wait, started) == (True, None)
+
+
+# --- audit log ---------------------------------------------------------------------
+
+
+def _audit_core(recorder, namespaces, deleted=None, **limits):
+    """A core over a fake cluster holding `namespaces` (name -> annotations)."""
+    from types import SimpleNamespace as NS
+
+    from mayfly import LABEL_MANAGED, LABEL_TEMPLATE
+    from mayfly.core import Mayfly
+    from mayfly.dns import NoDns
+
+    cfg = Config.model_validate({"limits": limits}) if limits else CFG
+
+    def ns(name):
+        return NS(
+            metadata=NS(
+                name=name,
+                labels={LABEL_MANAGED: "true", LABEL_TEMPLATE: "care"},
+                annotations=namespaces[name],
+                creationTimestamp=None,
+            ),
+            status=None,
+        )
+
+    class Kube:
+        async def managed_namespaces(self):
+            return [ns(n) for n in namespaces]
+
+        async def namespace(self, name):
+            return ns(name) if name in namespaces else None
+
+        async def annotate_namespace(self, name, ann):
+            namespaces[name].update({k: v for k, v in ann.items() if v is not None})
+
+        async def configmap(self, ns_, name):
+            return NS(data={"request.json": json.dumps({"template": "care", "name": "x", "env": {"backend": {"FOO": "bar"}}})})
+
+        async def delete_namespace(self, name):
+            (deleted if deleted is not None else []).append(name)
+
+    return Mayfly(cfg, Kube(), NoDns(cfg.dns, hosts.strategy(cfg.hosts)), CAT, audit=recorder)
+
+
+def _ann(owner="care_fe@feat/x", expires="2099-01-01T00:00:00Z", created="2026-12-23T10:00:00Z"):
+    from mayfly import ANN
+
+    return {
+        f"{ANN}/owner": owner,
+        f"{ANN}/created-by": "token:ci runner",
+        f"{ANN}/created-at": created,
+        f"{ANN}/expires-at": expires,
+        f"{ANN}/state": "ready",
+        f"{ANN}/name": "x",
+        f"{ANN}/timeline": json.dumps([{"step": "created", "title": "Namespace and DNS", "at": created}]),
+    }
+
+
+async def test_refused_create_is_recorded_with_the_request(recorder):
+    from mayfly.errors import LimitReached
+    from mayfly.models import Actor, CreateRequest
+
+    core = _audit_core(recorder, {"mf-hello-a-aaaa": _ann(owner="github:rithviknishad")}, max_per_owner=1)
+    agent = Actor(kind="token", name="ci runner", via="mcp", token_id="abcd1234", token_creator="github:rithviknishad")
+    with pytest.raises(LimitReached):
+        await core.create(CreateRequest(template="hello", name="b", owner="github:rithviknishad", ttl="1h"), agent)
+    (ev,) = recorder.events
+    assert (ev.action, ev.actor, ev.via, ev.ok) == ("create", "token:ci runner", "mcp", False)
+    assert ev.token_creator == "github:rithviknishad" and ev.token_id == "abcd1234"
+    assert ev.owner == "github:rithviknishad" and ev.template == "hello"
+    assert "per-owner maximum" in ev.message
+    assert ev.detail["request"] == {"template": "hello", "name": "b", "owner": "github:rithviknishad", "ttl": "1h"}
+    assert "seconds" in ev.detail
+
+
+async def test_extend_is_recorded_and_bad_input_too(recorder):
+    from mayfly.models import Actor
+
+    core = _audit_core(recorder, {"mf-care-x-abcd": _ann(expires="2099-01-01T00:00:00Z", created="2098-12-31T23:00:00Z")})
+    me = Actor(kind="github", name="rithviknishad", via="portal")
+    await core.extend("mf-care-x-abcd", "2h", me)
+    with pytest.raises(InvalidSpec):
+        await core.extend("mf-care-x-abcd", "5y", me)
+    ok, bad = recorder.events
+    assert (ok.action, ok.instance, ok.owner, ok.ok) == ("extend", "mf-care-x-abcd", "care_fe@feat/x", True)
+    assert ok.detail["expires_at_before"] == "2099-01-01T00:00:00Z" and ok.detail["expires_at"] == "2099-01-01T02:00:00Z"
+    assert bad.ok is False and bad.detail["ttl"] == "5y"
+
+
+async def test_reaper_destroy_keeps_the_last_state(recorder):
+    deleted = []
+    core = _audit_core(recorder, {"mf-care-x-abcd": _ann(expires="2020-01-01T00:00:00Z", created="2019-12-31T23:00:00Z")}, deleted)
+    report = await core.reap()
+    assert report["reaped"] == ["mf-care-x-abcd"] and deleted == ["mf-care-x-abcd"]
+    (ev,) = recorder.events
+    assert (ev.action, ev.actor, ev.via, ev.ok) == ("destroy", "mayfly:reaper", "reaper", True)
+    assert ev.detail["reason"] == "expired"
+    final = ev.detail["final"]
+    assert final["owner"] == "care_fe@feat/x" and final["created_by"] == "token:ci runner"
+    assert final["timeline"][0]["title"] == "Namespace and DNS"
+    assert final["request"]["env"] == {"backend": {"FOO": "bar"}}  # survives the namespace
+
+
+async def test_destroying_what_isnt_there_is_recorded(recorder):
+    from mayfly.errors import NotFound
+    from mayfly.models import Actor
+
+    core = _audit_core(recorder, {})
+    with pytest.raises(NotFound):
+        await core.destroy("mf-care-gone-0000", Actor(kind="token", name="bootstrap", via="api"))
+    (ev,) = recorder.events
+    assert (ev.action, ev.instance, ev.ok, ev.via) == ("destroy", "mf-care-gone-0000", False, "api")

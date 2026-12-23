@@ -1,0 +1,46 @@
+{# The audit log as a table: the History page, and one instance's history. #}
+{% macro events_table(events, show_instance=True) -%}
+<div class="table-scroll">
+  <table class="events">
+    <thead>
+      <tr>
+        <th>When (UTC)</th>
+        <th>Who</th>
+        <th>What</th>
+        {% if show_instance %}<th>Instance</th>{% endif %}
+        <th>Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for e in events %}
+      <tr class="{{ 'bad' if not e.ok }}" id="ev-{{ e.id }}">
+        <td class="when" data-label="When"><time datetime="{{ e.at|iso }}">{{ e.at|stamp }}</time></td>
+        <td class="who" data-label="Who">
+          <a href="/history?who={{ e.actor|urlencode }}">{{ e.actor }}</a>
+          {% if e.token_creator %}<small>token minted by <a href="/history?who={{ e.token_creator|urlencode }}">{{ e.token_creator }}</a></small>{% endif %}
+          {% if e.via %}<small>via {{ e.via }}</small>{% endif %}
+        </td>
+        <td class="what" data-label="What"><a class="act" href="/history?action={{ e.action|urlencode }}">{{ e.action }}</a></td>
+        {% if show_instance %}
+        <td class="inst" data-label="Instance">
+          {% if e.instance %}
+          <a href="/i/{{ e.instance }}">{{ e.instance }}</a>
+          {% if e.owner %}<small>for {{ e.owner }}</small>{% endif %}
+          {% endif %}
+        </td>
+        {% endif %}
+        <td class="res" data-label="Result">
+          {% if e.ok %}<span>{{ summary(e) or "done" }}</span>{% else %}<span class="err">{{ e.message or "failed" }}</span>{% endif %}
+          {% if e.detail %}
+          <details class="ev">
+            <summary>Details</summary>
+            <pre class="code">{{ detail_yaml(e) }}</pre>
+          </details>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{%- endmacro %}

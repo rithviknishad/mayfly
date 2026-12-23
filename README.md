@@ -63,15 +63,30 @@ agents ─┐                    ┌─ ns mf-care-login-flow-k3x9  (expires 18:
 people ─┼─ mayfly server ────┤    redis, api, celery, fe, Ingress
 CLI/CI ─┘  /mcp /v1 /        └─ ns mf-care-demo-p2qd ...
             │
-            ├─ shared Postgres: golden_care_<key> templates + mf_<id> per instance
+            ├─ shared Postgres: golden_care_<key> templates + mf_<id> per instance,
+            │                   and `mayfly` (the audit log, kept forever)
             ├─ Cloudflare DNS: one proxied CNAME per host -> the tunnel
             ├─ reaper CronJob (every 5 min): DNS record, database, namespace
             └─ warm CronJob (every 6 h): keeps a golden ready for new images
 ```
 
 - **State lives on the namespace** (labels, annotations, and a `mayfly-spec`
-  ConfigMap with the request and rendered overlay). The server keeps no
-  database and can restart at any time.
+  ConfigMap with the request and rendered overlay), so the server can
+  restart at any time. The one record that outlives instances is the audit
+  log, below.
+- **History (audit log).** Every change is recorded in the `events` table
+  of the `mayfly` database on the shared Postgres: create, extend, reset and
+  other actions, destroy (by a person, an agent or the reaper, with why),
+  and minting or revoking tokens. Each row says who (`github:<login>`,
+  `token:<name>` plus who minted that token, or `mayfly:reaper`), through
+  which door (portal, mcp, api, cli, reaper, warm), what was asked (the full
+  create request), and whether it worked; refused requests are rows too.
+  Destroy also stores the instance's last state and timeline. Nothing
+  prunes it and a trigger refuses UPDATE, DELETE and TRUNCATE. The portal's
+  History page filters it by person, change, door and instance, and a gone
+  instance's page shows its record. If Postgres is unreachable the request
+  still goes through and the event is logged as an `audit-unsaved` JSON
+  line instead.
 - **Provisioning is a pipeline** of Jobs and waits declared by the template
   (CARE: migrate, fixtures, snapshot, app up), advanced by a level-triggered
   loop in the server.
@@ -99,7 +114,10 @@ CLI/CI ─┘  /mcp /v1 /        └─ ns mf-care-demo-p2qd ...
   or deletes `mf-*` names that carry a `mayfly:<namespace>` comment, and
   re-reads a record before deleting it.
 - Personal tokens are stored as SHA-256 hashes, one Secret each, revoked by
-  deleting it.
+  deleting it. The audit log keeps a token's id, name and minter, never the
+  token.
+- Instance roles can't connect to the `mayfly` database (CONNECT is revoked
+  from PUBLIC, as for every database Mayfly makes).
 
 ## Templates
 
@@ -120,7 +138,7 @@ directory, push, and the new image serves it.
 
 ```sh
 uv sync
-uv run pytest            # needs kustomize on PATH
+uv run pytest            # needs kustomize on PATH; Postgres tests need MAYFLY_TEST_PG (see tests/test_pg.py)
 MAYFLY_ENV=dev MAYFLY_DEV_LOGIN=$USER MAYFLY_PUBLIC_URL=http://localhost:8000 \
   KUBECONFIG=~/.kube/some-test-cluster uv run mayfly-server
 ```

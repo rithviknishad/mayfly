@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import re
 import secrets
 import shlex
@@ -29,10 +30,12 @@ from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
 from .. import __version__, durations, hosts
+from ..audit import PAGE
 from ..auth import allowed_login
 from ..errors import InvalidSpec, MayflyError, NotFound
-from ..models import Actor, CreateRequest, Instance
+from ..models import Actor, AuditEvent, CreateRequest, Instance
 
+log = logging.getLogger("mayfly.web")
 HERE = Path(__file__).parent
 TTL_CHOICES = ["30m", "1h", "2h", "4h", "8h", "12h", "24h"]
 LIVE = ("provisioning", "seeding", "ready", "failed")
@@ -63,6 +66,49 @@ def _clock(dt: datetime | None) -> str:
     if dt.date() == datetime.now(UTC).date():
         return dt.strftime("%H:%M")
     return dt.strftime("%d %b %H:%M")
+
+
+def _stamp(dt: datetime | str | None) -> str:
+    """History rows: seconds matter, and the log is kept for years. Takes
+    the ISO strings stored in an event's detail too."""
+    if not dt:
+        return ""
+    if isinstance(dt, str):
+        dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+    dt = dt.astimezone(UTC)
+    if dt.year == datetime.now(UTC).year:
+        return dt.strftime("%d %b %H:%M:%S")
+    return dt.strftime("%d %b %Y %H:%M")
+
+
+def _summary(ev: AuditEvent) -> str:
+    """One line for a history row; the full record is under Details."""
+    d = ev.detail or {}
+    if ev.action == "create":
+        if d.get("reused"):
+            return "returned the existing live instance (same owner and name)"
+        parts = [d.get("profile") or (d.get("request") or {}).get("profile") or "custom profile"]
+        if d.get("ttl"):
+            parts.append(d["ttl"])
+        db = d.get("database") or {}
+        if db:
+            parts.append("warm database" if db.get("cloned_from_existing") else "cold build")
+        return " · ".join(parts)
+    if ev.action == "extend":
+        until = d.get("expires_at")
+        text = f"+{d.get('ttl')}"
+        if until:
+            text += f", until {_stamp(until)} UTC"
+        return text + (" (capped at the maximum lifetime)" if d.get("capped") else "")
+    if ev.action == "destroy":
+        return d.get("reason") or ""
+    if ev.action.startswith("token."):
+        return d.get("name") or d.get("token_id") or ""
+    return ""
+
+
+def _detail_yaml(ev: AuditEvent) -> str:
+    return yaml.safe_dump(ev.detail, sort_keys=False, allow_unicode=True, width=100) if ev.detail else ""
 
 
 def _dur(seconds: int | float) -> str:
@@ -109,13 +155,15 @@ class Portal:
             trim_blocks=True,
             lstrip_blocks=True,
         )
-        env.filters.update(iso=_iso, clock=_clock, dur=_dur, urlpath=_urlpath)
+        env.filters.update(iso=_iso, clock=_clock, stamp=_stamp, dur=_dur, urlpath=_urlpath)
         env.globals.update(
             pct=self._pct,
             who=self._who,
             host=self._host,
             can_reset=self._can_reset,
             has_action=self._has_action,
+            summary=_summary,
+            detail_yaml=_detail_yaml,
             v=__version__,
         )
         self.templates = Jinja2Templates(env=env)
@@ -175,7 +223,7 @@ class Portal:
         return resp
 
     def actor(self, login: str) -> Actor:
-        return Actor(kind="github", name=login)
+        return Actor(kind="github", name=login, via="portal")
 
     def page(self, fn):
         async def wrapped(request: Request) -> Response:
@@ -511,15 +559,31 @@ class Portal:
         spec_yaml = yaml.safe_dump(inst.spec, sort_keys=False) if inst.spec else None
         return {"inst": inst, "diag": diag, "spec_yaml": spec_yaml}
 
+    async def _history_of(self, ident: str) -> tuple[list[AuditEvent], str | None]:
+        """Everything recorded about one instance, oldest first."""
+        if not _id_like(ident):
+            return [], None
+        try:
+            return await self.ctx.audit.query(instance=ident, limit=1000, oldest_first=True), None
+        except Exception:
+            log.exception("history of %s", ident)
+            return [], "The audit log isn't reachable right now, so this history may be incomplete."
+
     async def detail(self, request: Request, login: str) -> Response:
         ident = request.path_params["id"]
         live = await self._live_context(ident)
+        events, history_error = await self._history_of(ident)
         if live is None:
-            return self.render(request, "gone.html", {"ident": ident}, status=404)
+            context = {"ident": ident, "gone_page": True, "history_error": history_error, **_gone_context(events)}
+            return self.render(request, "gone.html", context, status=404)
         inst = live["inst"]
         comps = inst.components or []
         first = next((c.name for c in comps if c.label == "api"), None) or next((c.name for c in comps if c.kind == "Deployment"), None)
-        return self.render(request, "instance.html", {**live, "log_component": first, "ttl_choices": ["1h", "2h", "4h", "8h"]})
+        return self.render(
+            request,
+            "instance.html",
+            {**live, "log_component": first, "ttl_choices": ["1h", "2h", "4h", "8h"], "events": events[::-1], "history_error": history_error},
+        )
 
     async def status(self, request: Request, login: str) -> Response:
         ident = request.path_params["id"]
@@ -595,11 +659,56 @@ class Portal:
 
     async def token_revoke(self, request: Request, login: str, form) -> Response:
         try:
-            await self.ctx.tokens.revoke(request.path_params["id"])
+            await self.ctx.tokens.revoke(request.path_params["id"], self.actor(login))
         except MayflyError as e:
             return self.done(request, str(e), ok=False, redirect="/tokens")
         request.session["flash"] = {"ok": True, "text": "Revoked the token. Anything still using it gets 401 from now on."}
         return RedirectResponse("/tokens", status_code=303)
+
+    # --- history ----------------------------------------------------------------
+
+    async def history(self, request: Request, login: str) -> Response:
+        q = request.query_params
+        filters = {k: (q.get(k) or "").strip()[:200] for k in ("who", "action", "via", "instance")}
+        failed = q.get("failed") == "1"
+        before = int(q["before"]) if (q.get("before") or "").isdigit() else None
+        events: list[AuditEvent] = []
+        facets: dict[str, list[str]] = {"who": [], "action": [], "via": []}
+        error = None
+        if not self.ctx.audit.enabled:
+            error = "The audit log lives on the shared Postgres, which isn't configured here (database.host)."
+        else:
+            try:
+                events = await self.ctx.audit.query(
+                    **{k: v or None for k, v in filters.items()}, failed=failed, before=before, limit=PAGE + 1
+                )
+                facets = await self.ctx.audit.facets()
+            except Exception:
+                log.exception("history page")
+                error = "The audit log isn't reachable right now. Try again in a minute."
+        more = len(events) > PAGE
+        events = events[:PAGE]
+        me = f"github:{login}"
+        if me not in facets["who"]:
+            facets["who"] = sorted([*facets["who"], me])
+        kept = {k: v for k, v in filters.items() if v}
+        if failed:
+            kept["failed"] = "1"
+        return self.render(
+            request,
+            "history.html",
+            {
+                "events": events,
+                "facets": facets,
+                "filters": filters,
+                "failed": failed,
+                "me": me,
+                "error": error,
+                "filtered": bool(kept),
+                "older": f"/history?{urlencode({**kept, 'before': events[-1].id})}" if more and events else None,
+                "newest": f"/history?{urlencode(kept)}" if before else None,
+            },
+        )
 
     # --- live updates -----------------------------------------------------------
 
@@ -628,6 +737,27 @@ class Portal:
 
     async def root(self, request: Request) -> Response:
         return RedirectResponse("/instances" if self.login_of(request) else "/login", status_code=303)
+
+
+def _id_like(ident: str) -> bool:
+    """Instance ids are DNS labels; anything else can't be in the log."""
+    return bool(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", ident))
+
+
+def _gone_context(events: list[AuditEvent]) -> dict:
+    """What a gone instance's page shows: the last state recorded at
+    destroy, the request it was created with, and how it ended."""
+    created = next((e for e in events if e.action == "create" and e.ok), None)
+    ended = next((e for e in reversed(events) if e.action == "destroy" and e.ok), None)
+    final = (ended.detail.get("final") if ended else None) or {}
+    request = final.get("request") or ((created.detail.get("request") if created else None) or None)
+    return {
+        "events": events[::-1],
+        "created": created,
+        "ended": ended,
+        "final": final,
+        "request_yaml": yaml.safe_dump(request, sort_keys=False, allow_unicode=True) if request else None,
+    }
 
 
 def _validation_message(e: ValidationError) -> str:
@@ -663,6 +793,7 @@ def routes(ctx) -> list[BaseRoute]:
         Route("/tokens", p.page(p.tokens_page), methods=["GET"]),
         Route("/tokens", p.action(p.token_create), methods=["POST"]),
         Route("/tokens/{id}/revoke", p.action(p.token_revoke), methods=["POST"]),
+        Route("/history", p.page(p.history), methods=["GET"]),
         Route("/events", p.events, methods=["GET"]),
         Mount("/static", StaticFiles(directory=str(HERE / "static")), name="static"),
     ]

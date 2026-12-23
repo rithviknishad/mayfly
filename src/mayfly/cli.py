@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 import httpx
 import yaml
 
+from . import __version__
+
 DEFAULT_URL = "https://mayfly.rithviknishad.dev"
 
 
@@ -31,7 +33,12 @@ class Api:
     def __init__(self, url: str, token: str | None):
         if not token:
             raise CliError("Set MAYFLY_TOKEN (create one on the portal's Tokens page).")
-        self.client = httpx.Client(base_url=url.rstrip("/") + "/v1", headers={"Authorization": f"Bearer {token}"}, timeout=960)
+        self.client = httpx.Client(
+            base_url=url.rstrip("/") + "/v1",
+            # The user agent tells the audit log a change came from this CLI.
+            headers={"Authorization": f"Bearer {token}", "User-Agent": f"mayfly-cli/{__version__}"},
+            timeout=960,
+        )
 
     def call(self, method: str, path: str, **kw):
         try:

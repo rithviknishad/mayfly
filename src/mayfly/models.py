@@ -11,14 +11,46 @@ State = Literal["provisioning", "seeding", "ready", "failed", "expired", "destro
 
 
 class Actor(BaseModel):
-    """Who made a request: a GitHub user in the portal, or a named token."""
+    """Who made a request: a GitHub user in the portal, a named token, or
+    Mayfly itself (the reaper)."""
 
-    kind: Literal["github", "token"]
+    kind: Literal["github", "token", "mayfly"]
     name: str
+    # Where the request came in: portal, mcp, api, cli, reaper or warm. Only
+    # the audit log reads it.
+    via: str | None = None
+    # Personal tokens: the token's id and who minted it. A token's name is
+    # free text and its Secret goes away on revoke, so the audit log copies
+    # both at request time to keep "who is behind this token".
+    token_id: str | None = None
+    token_creator: str | None = None
 
     @property
     def id(self) -> str:
         return f"{self.kind}:{self.name}"
+
+
+REAPER = Actor(kind="mayfly", name="reaper", via="reaper")
+
+
+class AuditEvent(BaseModel):
+    """One row of the audit log: a change someone asked for, and how it went."""
+
+    id: int | None = None
+    at: datetime | None = None
+    actor: str
+    via: str | None = None
+    token_id: str | None = None
+    token_creator: str | None = None
+    # create, extend, destroy, reset_database (or another template action),
+    # token.create, token.revoke
+    action: str
+    instance: str | None = None
+    template: str | None = None
+    owner: str | None = None
+    ok: bool = True
+    message: str | None = None
+    detail: dict[str, Any] = Field(default_factory=dict)
 
 
 class ImageRequest(BaseModel):

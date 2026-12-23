@@ -21,7 +21,10 @@ def routes(ctx: Context) -> list[Route]:
         a = await ctx.tokens.verify(bearer(request.headers))
         if a is None:
             raise _Unauthorized()
-        return a
+        # The audit log's "via": our CLI says who it is; anything else
+        # (CI scripts, Playwright globalSetup) is plain API.
+        cli = request.headers.get("user-agent", "").startswith("mayfly-cli/")
+        return a.model_copy(update={"via": "cli" if cli else "api"})
 
     def handler(fn):
         async def wrapped(request: Request) -> Response:

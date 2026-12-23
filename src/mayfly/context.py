@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from . import dns as dns_mod
 from . import hosts
+from .audit import Audit
 from .auth import GitHub, TokenStore
 from .config import Config
 from .core import Mayfly
@@ -25,6 +26,7 @@ class Context:
     github: GitHub
     hub: Hub
     catalog: Catalog
+    audit: Audit
 
     @classmethod
     def build(cls, cfg: Config, kube: Kube | None = None, dns: dns_mod.Provider | None = None) -> "Context":
@@ -35,13 +37,15 @@ class Context:
         pg = None
         if cfg.database.host and cfg.secrets.postgres_password:
             pg = Pg(cfg.database, cfg.secrets.postgres_password)
-        core = Mayfly(cfg, kube, dns, catalog, Resolver(), pg=pg)
+        audit = Audit(pg, cfg.database.audit_db)
+        core = Mayfly(cfg, kube, dns, catalog, Resolver(), pg=pg, audit=audit)
         return cls(
             cfg=cfg,
             kube=kube,
             core=core,
-            tokens=TokenStore(cfg, kube),
+            tokens=TokenStore(cfg, kube, audit),
             github=GitHub(cfg),
             hub=Hub(kube),
             catalog=catalog,
+            audit=audit,
         )

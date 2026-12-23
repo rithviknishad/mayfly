@@ -22,6 +22,7 @@ from urllib.parse import urlencode
 import httpx
 
 from . import ANN, LABEL_MANAGED, LABEL_TOKEN
+from .audit import Audit
 from .config import Config
 from .errors import Forbidden, InvalidSpec, NotFound
 from .kube import Kube
@@ -45,10 +46,12 @@ class TokenInfo:
 class TokenStore:
     CACHE_SECONDS = 30
 
-    def __init__(self, cfg: Config, kube: Kube):
+    def __init__(self, cfg: Config, kube: Kube, audit: Audit | None = None):
         self.cfg = cfg
         self.kube = kube
-        self._cache: dict[str, tuple[float, tuple[str, str] | None]] = {}
+        self.audit = audit or Audit()
+        # tid -> (fetched at, (sha256, name, created by) or None)
+        self._cache: dict[str, tuple[float, tuple[str, str, str | None] | None]] = {}
 
     def _secret_name(self, tid: str) -> str:
         return f"mayfly-token-{tid}"
@@ -69,20 +72,25 @@ class TokenStore:
             entry = None
             if sec and (sec.metadata.labels or {}).get(LABEL_TOKEN) == "true" and sec.data:
                 digest = base64.b64decode(sec.data.get("sha256", "")).decode()
-                name = (sec.metadata.annotations or {}).get(f"{ANN}/token-name", tid)
-                entry = (digest, name)
+                ann = sec.metadata.annotations or {}
+                entry = (digest, ann.get(f"{ANN}/token-name", tid), ann.get(f"{ANN}/created-by") or None)
             hit = (time.monotonic(), entry)
             self._cache[tid] = hit
         entry = hit[1]
         if entry and hmac.compare_digest(_sha(token), entry[0]):
-            return Actor(kind="token", name=entry[1])
+            return Actor(kind="token", name=entry[1], token_id=tid, token_creator=entry[2])
         return None
 
     async def create(self, name: str, actor: Actor) -> tuple[str, TokenInfo]:
         name = name.strip()
+        async with self.audit.track(actor, "token.create", detail={"name": name}) as ev:
+            return await self._create(name, actor, ev)
+
+    async def _create(self, name: str, actor: Actor, ev) -> tuple[str, TokenInfo]:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._@/-]{0,59}", name):
             raise InvalidSpec("Token names use letters, digits, spaces and . _ @ / - (up to 60).")
         tid = secrets.token_hex(4)
+        ev.detail["token_id"] = tid  # never the token itself
         token = f"mft_{tid}_{secrets.token_urlsafe(32)}"
         created = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         await self.kube.create_secret(
@@ -113,11 +121,17 @@ class TokenStore:
             out.append(TokenInfo(tid, a.get(f"{ANN}/token-name", tid), a.get(f"{ANN}/created-by", ""), a.get(f"{ANN}/created-at", "")))
         return sorted(out, key=lambda t: t.created_at, reverse=True)
 
-    async def revoke(self, tid: str) -> None:
-        if not re.fullmatch(r"[a-z0-9]{8}", tid):
-            raise NotFound(f"No token {tid!r}.")
-        await self.kube.delete_secret(self.cfg.namespace, self._secret_name(tid))
-        self._cache.pop(tid, None)
+    async def revoke(self, tid: str, actor: Actor) -> None:
+        async with self.audit.track(actor, "token.revoke", detail={"token_id": tid}) as ev:
+            if not re.fullmatch(r"[a-z0-9]{8}", tid):
+                raise NotFound(f"No token {tid!r}.")
+            # Name and minter go into the log: after this the Secret is gone.
+            sec = await self.kube.own_secret(self.cfg.namespace, self._secret_name(tid))
+            if sec:
+                a = sec.metadata.annotations or {}
+                ev.detail.update(name=a.get(f"{ANN}/token-name"), created_by=a.get(f"{ANN}/created-by"))
+            await self.kube.delete_secret(self.cfg.namespace, self._secret_name(tid))
+            self._cache.pop(tid, None)
 
 
 def bearer(headers) -> str | None:

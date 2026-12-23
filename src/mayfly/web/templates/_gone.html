@@ -1,7 +1,10 @@
 <section id="live" class="live" aria-live="polite">
   <div class="empty">
     <b>This instance is gone</b>
-    <p>It expired or was destroyed, and everything in it was deleted.</p>
-    <a class="btn" href="/instances">Back to instances</a>
+    <p>It expired or was destroyed, and everything in it was deleted. What was asked of it, and by whom, stays in the history.</p>
+    <div class="actions">
+      <a class="btn" href="/instances">Back to instances</a>
+      {% if not gone_page %}<a class="btn" href="/i/{{ ident }}">See its history</a>{% endif %}
+    </div>
   </div>
 </section>

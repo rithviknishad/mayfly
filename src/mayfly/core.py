@@ -31,12 +31,14 @@ from . import (
     pg as pgmod,
     secretgen,
 )
+from .audit import Audit
 from .config import Config
 from .dns import Provider
 from .dnscheck import Propagation
 from .errors import Conflict, InvalidSpec, LimitReached, MayflyError, NotFound, Unavailable
 from .kube import Kube, gather_limited
 from .models import (
+    REAPER,
     Actor,
     ComponentStatus,
     CreateRequest,
@@ -120,6 +122,7 @@ class Mayfly:
         catalog: Catalog,
         resolver: images.Resolver | None = None,
         pg: pgmod.Pg | None = None,
+        audit: Audit | None = None,
     ):
         self.cfg = cfg
         self.kube = kube
@@ -127,6 +130,9 @@ class Mayfly:
         self.catalog = catalog
         self.resolver = resolver or images.Resolver()
         self.pg = pg
+        # Every change below is recorded here (see audit.py): the one record
+        # that outlives the instance namespaces.
+        self.audit = audit or Audit()
         self.strategy = hosts.strategy(cfg.hosts)
         # Only when Mayfly makes the records: then they're new, and a lookup
         # before they reach the nameservers gets NXDOMAIN cached downstream.
@@ -322,9 +328,19 @@ class Mayfly:
         return comps, params, ttl, env
 
     async def create(self, req: CreateRequest, actor: Actor) -> Instance:
+        asked = {"template": req.template, **req.model_dump(mode="json", exclude_defaults=True)}
+        async with self.audit.track(actor, "create", template=req.template, detail={"request": asked}) as ev:
+            inst = await self._create(req, actor, ev)
+            ev.instance, ev.owner = inst.id, inst.owner
+            if inst.state == "failed":
+                ev.ok, ev.message = False, inst.message
+            return inst
+
+    async def _create(self, req: CreateRequest, actor: Actor, ev) -> Instance:
         tpl = self.catalog.get(req.template)
         comps, params, ttl, env = self._plan(req, tpl)
         owner = (req.owner or actor.id).strip()[:120]
+        ev.owner = owner
         name_slug = hosts.slugify(req.name)[:40].strip("-")
         if not name_slug:
             raise InvalidSpec("The name needs at least one letter or digit.")
@@ -340,6 +356,7 @@ class Mayfly:
             live = [i for i in await self.list() if i.state not in ("expired", "destroying")]
             for i in live:
                 if i.owner == owner and i.template == tpl.name and hosts.slugify(i.name) == name_slug:
+                    ev.detail["reused"] = True
                     return i  # idempotent retry
             counted = [i for i in live if not i.owner.startswith(SYSTEM_OWNER)]
             if not system and len(counted) >= self.cfg.limits.max_instances:
@@ -431,6 +448,17 @@ class Mayfly:
             # a later step fails. The database comes after, so a database
             # without a namespace is always safe to sweep.
             await self.kube.create_namespace(ident, labels, annotations)
+            ev.instance = ident
+            ev.detail.update(
+                profile=annotations[A_PROFILE] or None,
+                ttl=durations.canonical(ttl),
+                expires_at=iso(expires),
+                components=comps,
+                images=shown,
+                hosts=fqdns,
+            )
+            if golden:
+                ev.detail["database"] = {"golden": golden, "cloned_from_existing": hit}
 
         try:
             await self._retry_forbidden(self.kube.apply, fence.role_binding(self.cfg, ident))
@@ -704,28 +732,38 @@ class Mayfly:
     # --- changing ---------------------------------------------------------------
 
     async def extend(self, ident: str, ttl: str, actor: Actor) -> Instance:
-        ns = await self._ns(ident)
-        inst = self._from_ns(ns)
-        if inst.state == "destroying":
-            raise Conflict(f"{ident} is being destroyed.")
-        lim = self.cfg.limits
-        try:
-            add = durations.parse(ttl)
-        except ValueError as e:
-            raise InvalidSpec(str(e))
-        if add > lim.td("max_ttl"):
-            raise InvalidSpec(f"You can extend by at most {lim.max_ttl} at a time.")
-        cap = inst.created_at + lim.td("max_lifetime")
-        new = min(max(inst.expires_at, now()) + add, cap)
-        msg = None
-        if new == cap:
-            msg = f"Capped at the {lim.max_lifetime} maximum lifetime."
-        await self._set(ident, message=msg, **{A_EXPIRES: iso(new), A_TIMELINE: await self._timeline(ns, "extended", f"Extended by {ttl} ({actor.id})")})
-        return await self.get(ident)
+        async with self.audit.track(actor, "extend", instance=ident, detail={"ttl": ttl}) as ev:
+            ns = await self._ns(ident)
+            inst = self._from_ns(ns)
+            ev.template, ev.owner = inst.template, inst.owner
+            if inst.state == "destroying":
+                raise Conflict(f"{ident} is being destroyed.")
+            lim = self.cfg.limits
+            try:
+                add = durations.parse(ttl)
+            except ValueError as e:
+                raise InvalidSpec(str(e))
+            if add > lim.td("max_ttl"):
+                raise InvalidSpec(f"You can extend by at most {lim.max_ttl} at a time.")
+            cap = inst.created_at + lim.td("max_lifetime")
+            new = min(max(inst.expires_at, now()) + add, cap)
+            msg = None
+            if new == cap:
+                msg = f"Capped at the {lim.max_lifetime} maximum lifetime."
+                ev.detail["capped"] = True
+            ev.detail.update(expires_at_before=iso(inst.expires_at), expires_at=iso(new))
+            await self._set(ident, message=msg, **{A_EXPIRES: iso(new), A_TIMELINE: await self._timeline(ns, "extended", f"Extended by {ttl} ({actor.id})")})
+            return await self.get(ident)
 
     async def run_action(self, ident: str, action: str, actor: Actor, timeout: float = 180) -> Instance:
-        ns = await self._ns(ident)
-        inst = self._from_ns(ns)
+        async with self.audit.track(actor, action, instance=ident) as ev:
+            ns = await self._ns(ident)
+            inst = self._from_ns(ns)
+            ev.template, ev.owner = inst.template, inst.owner
+            return await self._run_action(ns, inst, action, actor, timeout)
+
+    async def _run_action(self, ns, inst: Instance, action: str, actor: Actor, timeout: float) -> Instance:
+        ident = inst.id
         if inst.state not in ("ready", "failed"):
             raise Conflict(f"{ident} is {inst.state}; wait until it's ready.", hint="wait_until_ready blocks until then.")
         tpl = self.catalog.get(inst.template)
@@ -790,20 +828,54 @@ class Mayfly:
         await self._set(ident, **{A_TIMELINE: await self._timeline(ns, "reset_database", f"Database reset from {golden} in {secs:.1f}s ({actor.id})")})
         return await self.get(ident)
 
-    async def destroy(self, ident: str, actor: Actor | None = None) -> Instance:
-        ns = await self._ns(ident)
-        inst = self._from_ns(ns)
-        if inst.state != "destroying":
-            await self._set(ident, state="destroying", message=f"Destroyed by {actor.id if actor else 'the reaper'}.")
-        await self._delete_dns(ns)
-        if self.pg and (ns.metadata.annotations or {}).get(A_GOLDEN):
-            try:
-                await self.pg.drop_instance(ident)
-            except Exception:  # the reaper's sweep retries; don't keep the namespace alive for it
-                log.exception("drop database for %s", ident)
-        await self.kube.delete_namespace(ident)
-        inst.state = "destroying"
-        return inst
+    async def destroy(self, ident: str, actor: Actor | None = None, reason: str | None = None) -> Instance:
+        """`actor` None means the reaper; `reason` says why it reaped."""
+        detail = {"reason": reason} if reason else {}
+        async with self.audit.track(actor or REAPER, "destroy", instance=ident, detail=detail) as ev:
+            ns = await self._ns(ident)
+            inst = self._from_ns(ns)
+            ev.template, ev.owner = inst.template, inst.owner
+            # The namespace, and everything on it, is about to go: keep what
+            # the instance was so its page can still say so.
+            ev.detail["final"] = await self._snapshot(inst)
+            if inst.state != "destroying":
+                await self._set(ident, state="destroying", message=f"Destroyed by {actor.id if actor else 'the reaper'}.")
+            await self._delete_dns(ns)
+            if self.pg and (ns.metadata.annotations or {}).get(A_GOLDEN):
+                try:
+                    await self.pg.drop_instance(ident)
+                except Exception:  # the reaper's sweep retries; don't keep the namespace alive for it
+                    log.exception("drop database for %s", ident)
+            await self.kube.delete_namespace(ident)
+            inst.state = "destroying"
+            return inst
+
+    async def _snapshot(self, inst: Instance) -> dict:
+        snap = inst.model_dump(
+            mode="json",
+            include={
+                "name",
+                "template",
+                "profile",
+                "owner",
+                "created_by",
+                "created_at",
+                "expires_at",
+                "state",
+                "message",
+                "hosts",
+                "components_enabled",
+                "timeline",
+                "database",
+            },
+        )
+        try:
+            cm = await self.kube.configmap(inst.id, SPEC_CM)
+            if cm and cm.data and "request.json" in cm.data:
+                snap["request"] = json.loads(cm.data["request.json"])
+        except Exception:  # a snapshot without the request beats no destroy
+            log.warning("no stored request for %s", inst.id, exc_info=True)
+        return snap
 
     async def _delete_dns(self, ns) -> None:
         ident = ns.metadata.name
@@ -828,8 +900,16 @@ class Mayfly:
             created = parse_iso(a.get(A_CREATED)) or ns.metadata.creationTimestamp
             lifetime_over = created and now() - created > self.cfg.limits.td("max_lifetime") + timedelta(hours=1)
             if everything or expires is None or expires <= now() or lifetime_over:
+                if everything:
+                    reason = "reap-all"
+                elif expires is None:
+                    reason = "no expiry set"
+                elif expires <= now():
+                    reason = "expired"
+                else:
+                    reason = "past the maximum lifetime"
                 try:
-                    await self.destroy(ns.metadata.name)
+                    await self.destroy(ns.metadata.name, reason=reason)
                     reaped.append(ns.metadata.name)
                 except Exception:
                     log.exception("reap %s", ns.metadata.name)
@@ -863,7 +943,7 @@ class Mayfly:
         an instance (which builds the golden if it's missing, and pulls the
         images onto the node) and destroying it once it's ready."""
         out = []
-        actor = Actor(kind="token", name="mayfly-warm")
+        actor = Actor(kind="token", name="mayfly-warm", via="warm")
         for target in self.cfg.warm:
             req = CreateRequest(
                 template=target.template,

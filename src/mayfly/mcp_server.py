@@ -41,14 +41,22 @@ class Verifier(TokenVerifier):
         actor = await self.ctx.tokens.verify(token)
         if actor is None:
             return None
-        return AccessToken(token=token, client_id=actor.name, scopes=[], claims={"kind": actor.kind})
+        claims = {"kind": actor.kind, "token_id": actor.token_id, "token_creator": actor.token_creator}
+        return AccessToken(token=token, client_id=actor.name, scopes=[], claims=claims)
 
 
 def _actor() -> Actor:
     tok = get_access_token()
     if tok is None:
         raise ToolError("Not authenticated.")
-    return Actor(kind="token", name=tok.client_id)
+    claims = tok.claims or {}
+    return Actor(
+        kind="token",
+        name=tok.client_id,
+        via="mcp",
+        token_id=claims.get("token_id"),
+        token_creator=claims.get("token_creator"),
+    )
 
 
 def _err(e: MayflyError) -> ToolError:

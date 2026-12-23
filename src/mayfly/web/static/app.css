@@ -310,6 +310,43 @@ td form { margin: 0; }
 .deflist dt { font-family: var(--font-mono); font-size: 12px; color: var(--fg); }
 .deflist dd { margin: 0; font-size: 13.5px; color: var(--muted); }
 
+/* ---- history (the audit log) ---- */
+.section-h { font-size: 1.05rem; font-weight: 600; }
+.filters .filter-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+@media (min-width: 560px) { .filters .filter-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 900px) { .filters .filter-row { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.filters .foot-row .spacer { flex: 1; }
+.check { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--fg); cursor: pointer; }
+.check input { accent-color: var(--accent); margin: 0; }
+table.events td { font-size: 13.5px; }
+table.events td small { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+table.events td a { text-decoration: none; overflow-wrap: anywhere; }
+table.events td a:hover { text-decoration: underline; }
+table.events .when { font-family: var(--font-mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+table.events .who, table.events .inst { min-width: 160px; }
+table.events .inst a { font-family: var(--font-mono); font-size: 12.5px; }
+table.events .act { font-family: var(--font-mono); font-size: 12.5px; color: var(--fg); white-space: nowrap; }
+table.events .res { min-width: 240px; overflow-wrap: anywhere; }
+table.events tr.bad td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+details.ev > summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-top: 4px; width: max-content; }
+details.ev pre.code { margin: 6px 0 0; max-height: 360px; overflow: auto; }
+/* Phones: one card per event instead of a table to scroll sideways. */
+@media (max-width: 759px) {
+  table.events thead { display: none; }
+  table.events, table.events tbody, table.events tr, table.events td { display: block; }
+  table.events tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  table.events tr:last-child { border-bottom: 0; }
+  table.events td { border: 0; padding: 2px 14px; min-width: 0; }
+  table.events td.what, table.events td.inst { display: inline-block; padding-right: 0; }
+  table.events td.inst small { display: inline; margin-left: 6px; }
+  table.events td.res { padding-top: 4px; }
+  table.events td.who small { display: inline-block; margin-left: 6px; white-space: nowrap; }
+  table.events tr.bad td:first-child { box-shadow: none; }
+  table.events tr.bad { box-shadow: inset 3px 0 0 var(--warn); }
+}
+.pager { display: flex; gap: 16px; justify-content: flex-end; font-size: 13.5px; }
+.gone-record, .instance-history { display: grid; gap: 14px; }
+
 /* ---- login ---- */
 .login { min-height: 70vh; display: grid; place-items: center; }
 .login .card { width: min(420px, 100%); padding: 28px; gap: 16px; text-align: left; }
