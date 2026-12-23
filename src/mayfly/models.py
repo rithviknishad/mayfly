@@ -68,7 +68,7 @@ class CreateRequest(BaseModel):
         default=None,
         description="Who the instance is for, e.g. care_fe@feat/login. Defaults to the caller.",
     )
-    ttl: str | None = Field(default=None, description="How long to keep it, e.g. 2h. Default 2h, max 24h.")
+    ttl: str | None = Field(default=None, description="How long to keep it, e.g. 2h. Default 2h; the server sets the maximum.")
     components: dict[str, bool] = Field(default_factory=dict)
     params: dict[str, Any] = Field(default_factory=dict)
     images: dict[str, ImageRequest | str] = Field(default_factory=dict)

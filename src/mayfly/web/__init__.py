@@ -37,7 +37,10 @@ from ..models import Actor, AuditEvent, CreateRequest, Instance
 
 log = logging.getLogger("mayfly.web")
 HERE = Path(__file__).parent
-TTL_CHOICES = ["30m", "1h", "2h", "4h", "8h", "12h", "24h"]
+# Offered up to the configured max_ttl, so a deployment that allows
+# long-lived instances (e.g. 30d) offers them without a code change.
+TTL_CHOICES = ["30m", "1h", "2h", "4h", "8h", "12h", "24h", "3d", "7d", "14d", "30d"]
+EXTEND_CHOICES = ["1h", "2h", "4h", "8h", "24h", "7d", "30d"]
 LIVE = ("provisioning", "seeding", "ready", "failed")
 
 SECURITY_HEADERS = {
@@ -579,10 +582,12 @@ class Portal:
         inst = live["inst"]
         comps = inst.components or []
         first = next((c.name for c in comps if c.label == "api"), None) or next((c.name for c in comps if c.kind == "Deployment"), None)
+        max_ttl = self.cfg.limits.td("max_ttl")
+        extend = [t for t in EXTEND_CHOICES if durations.parse(t) <= max_ttl]
         return self.render(
             request,
             "instance.html",
-            {**live, "log_component": first, "ttl_choices": ["1h", "2h", "4h", "8h"], "events": events[::-1], "history_error": history_error},
+            {**live, "log_component": first, "ttl_choices": extend, "events": events[::-1], "history_error": history_error},
         )
 
     async def status(self, request: Request, login: str) -> Response:

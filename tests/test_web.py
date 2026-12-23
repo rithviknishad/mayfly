@@ -502,3 +502,16 @@ def test_live_instance_page_has_its_history():
     html = client.get("/i/mf-care-login-flow-k3x9").text
     assert 'id="history-h"' in html and "reset_database" in html
     assert "/history?instance=mf-care-login-flow-k3x9" in html
+
+
+def test_ttl_choices_follow_the_configured_limits():
+    client, ctx = make()
+    sign_in(client)
+    form = client.get("/new").text
+    assert 'value="24h"' in form and 'value="30d"' not in form  # engine default max_ttl: 24h
+    detail = client.get("/i/mf-care-login-flow-k3x9").text
+    assert "+24h" in detail and "+7d" not in detail
+    ctx.cfg.limits.max_ttl = "30d"
+    ctx.cfg.limits.max_lifetime = "30d"
+    assert 'value="30d"' in client.get("/new").text
+    assert "+30d" in client.get("/i/mf-care-login-flow-k3x9").text

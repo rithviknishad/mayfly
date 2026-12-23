@@ -96,7 +96,9 @@ def build(ctx: Context) -> FastMCP:
         profile: for CARE, "playwright" (default: SPA + API + fixtures),
           "playwright-backend" (API only, for a local care_fe checkout),
           "demo" or "empty".
-        ttl: e.g. "1h". Default 2h, maximum 24h. Extend later if needed.
+        ttl: e.g. "1h". Default 2h. The server sets the maximum (an error
+          names it). Ask for days only when people will keep using the
+          instance; extend later if needed.
         components: switch template components on/off, e.g. {"fixtures": false}.
         images: per slot, a git ref with a published image ("develop") or a
           full allowlisted image reference.
@@ -154,7 +156,7 @@ def build(ctx: Context) -> FastMCP:
 
     @mcp.tool
     async def extend_instance(id: str, ttl: str = "1h") -> dict[str, Any]:
-        """Push the expiry later by `ttl` (at most 24h at a time, 3 days in total)."""
+        """Push the expiry later by `ttl`, within the server's per-extension and total-lifetime limits."""
         try:
             return (await core.extend(id, ttl, _actor())).model_dump(mode="json")
         except MayflyError as e:

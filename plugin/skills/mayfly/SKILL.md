@@ -23,7 +23,8 @@ Tools come from the `mayfly` MCP server: `list_templates`, `create_instance`,
 2. **Reuse first**: `list_instances(owner=...)`. If one is `ready` or still
    provisioning, use it.
 3. **Otherwise create**: `create_instance(name="login-flow", owner=..., profile=..., ttl="2h")`.
-   Choose a TTL that covers the task (max 24h). Calling it again with the
+   Choose a TTL that covers the task; the server caps it, and the
+   error names the maximum. Calling it again with the
    same owner and name returns the same instance, so a retry is safe.
 4. **Wait**: `wait_until_ready(id)`. Usually ~20 seconds: the database is
    cloned from a ready-made template. If the backend image is new since the
