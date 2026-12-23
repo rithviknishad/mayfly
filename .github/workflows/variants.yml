@@ -90,6 +90,7 @@ jobs:
           VERSION: ${{ steps.r.outputs.version }}
           SOURCES: ${{ steps.r.outputs.sources }}
         run: |
+          exec > >(tee -a build.log) 2>&1
           docker build -f care/docker/prod.Dockerfile -t care-variant:base \
             --build-arg ADDITIONAL_PLUGS="$PLUGS" --build-arg APP_VERSION="$VERSION" care
           # care's prod.Dockerfile sets ADDITIONAL_PLUGS only in its builder
@@ -102,6 +103,14 @@ jobs:
                 --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" -
           docker push "$IMAGE"
           echo "Built $IMAGE: $VERSION" >> "$GITHUB_STEP_SUMMARY"
+      # Job logs need a token to read; annotations are public, so a failure
+      # carries the end of its output where anyone (or an agent) can see it.
+      - name: Report the failure
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          tail -n 25 build.log | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }' > tail.txt
+          echo "::error title=build failed::$(cat tail.txt)"
 
   care_fe:
     needs: plan
@@ -150,6 +159,7 @@ jobs:
           SOURCES: ${{ steps.r.outputs.sources }}
           COMPONENTS: ${{ matrix.v.registered_components }}
         run: |
+          exec > >(tee -a build.log) 2>&1
           # Empty API URL: runtime config supplies each instance's origin.
           printf 'REACT_CARE_API_URL=\nREACT_MFE_REGISTERED_COMPONENTS=%s\n' "$COMPONENTS" > care_fe/.env.local
           docker build -t care-fe-variant:0 care_fe
@@ -168,3 +178,11 @@ jobs:
                 --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" -
           docker push "$IMAGE"
           echo "Built $IMAGE: $VERSION" >> "$GITHUB_STEP_SUMMARY"
+      # Job logs need a token to read; annotations are public, so a failure
+      # carries the end of its output where anyone (or an agent) can see it.
+      - name: Report the failure
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          tail -n 25 build.log | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }' > tail.txt
+          echo "::error title=build failed::$(cat tail.txt)"
