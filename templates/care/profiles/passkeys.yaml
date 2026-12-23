@@ -1,0 +1,25 @@
+title: Passkeys
+description: >-
+  SPA + API + fixtures with passkey (WebAuthn) sign-in: care with the
+  care_passkeys plug and care_fe with the care_passkeys_fe login button,
+  served from the instance's own origin at /plugs/care_passkeys_fe. Both
+  images come from the `passkeys` variant (images/variants.yaml, rebuilt
+  daily from the plugs' main branches). Production-like settings, as in
+  demo. Passkeys are bound to the instance's host, so they go with it.
+components: [fixtures]
+images:
+  backend: ghcr.io/rithviknishad/mayfly-care:variant-passkeys
+  frontend: ghcr.io/rithviknishad/mayfly-care-fe:variant-passkeys
+env:
+  backend:
+    # care_passkeys' system checks (care_passkeys.E001-E005) fail `migrate`
+    # if these are missing or don't match the origin. ALLOWED_ORIGINS is a
+    # comma-separated list, not JSON.
+    PASSKEY_RP_ID: "{{host}}"
+    PASSKEY_ALLOWED_ORIGINS: "{{origin}}"
+    PASSKEY_RP_NAME: CARE (Mayfly)
+    # The MFE ships inside the variant's care_fe image (same origin), so the
+    # URL is relative and the golden database works on any instance host.
+    MAYFLY_PLUG_CONFIGS: >-
+      [{"slug": "care_passkeys_fe", "meta": {"url": "/plugs/care_passkeys_fe/assets/remoteEntry.js",
+      "localPath": "/plugs/care_passkeys_fe", "name": "care_passkeys_fe"}}]

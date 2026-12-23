@@ -1,0 +1,170 @@
+# Builds the image variants in images/variants.yaml: CARE images with plugs
+# baked in, for template profiles that need them.
+#
+#   ghcr.io/rithviknishad/mayfly-care:variant-<name>      care + backend plugs
+#   ghcr.io/rithviknishad/mayfly-care-fe:variant-<name>   care_fe + MFE plugs
+#
+# Every ref is resolved to a commit SHA first (images/resolve.py) and the
+# result is stamped on the image as the `dev.rithviknishad.mayfly.sources`
+# label. A variant whose sources match the published image is skipped:
+# builds aren't reproducible, so a rebuild would change the digest, and a
+# new backend digest means a new golden database, which makes the next
+# instance migrate and seed from scratch for nothing. Changed the build
+# itself (this file, a Dockerfile)? Run it by hand with `force`.
+name: image variants
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily, after the care-fe image build
+  push:
+    branches: [main]
+    paths: ["images/**", ".github/workflows/variants.yml"]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if no ref moved
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      care: ${{ steps.m.outputs.care }}
+      care_fe: ${{ steps.m.outputs.care_fe }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        run: |
+          for part in care care_fe; do
+            echo "$part=$(yq -o=json -I=0 "[to_entries[] | select(.value.$part) | {\"variant\": .key} + .value.$part]" images/variants.yaml)" >> "$GITHUB_OUTPUT"
+          done
+
+  care:
+    needs: plan
+    if: needs.plan.outputs.care != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        v: ${{ fromJSON(needs.plan.outputs.care) }}
+    env:
+      V: ${{ toJSON(matrix.v) }}
+      IMAGE: ghcr.io/rithviknishad/mayfly-care:variant-${{ matrix.v.variant }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve refs
+        id: r
+        run: python3 images/resolve.py care >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Skip if nothing moved
+        id: skip
+        env:
+          SOURCES: ${{ steps.r.outputs.sources }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          have=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' 2>/dev/null \
+            | jq -r '(.config.Labels // .["linux/amd64"].config.Labels // {})["dev.rithviknishad.mayfly.sources"] // ""') || have=""
+          if [ "$have" = "$SOURCES" ] && [ "$FORCE" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE is current: $SOURCES" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.skip.outputs.skip != 'true'
+        with:
+          repository: ${{ matrix.v.repo }}
+          ref: ${{ steps.r.outputs.sha }}
+          path: care
+      - name: Build and push
+        if: steps.skip.outputs.skip != 'true'
+        env:
+          PLUGS: ${{ steps.r.outputs.plugs }}
+          VERSION: ${{ steps.r.outputs.version }}
+          SOURCES: ${{ steps.r.outputs.sources }}
+        run: |
+          docker build -f care/docker/prod.Dockerfile -t care-variant:base \
+            --build-arg ADDITIONAL_PLUGS="$PLUGS" --build-arg APP_VERSION="$VERSION" care
+          # care's prod.Dockerfile sets ADDITIONAL_PLUGS only in its builder
+          # stage: the runtime image has the plugs installed but not enabled,
+          # because Django reads the plug names from that variable at start.
+          # shellcheck disable=SC2016 # $ADDITIONAL_PLUGS is Dockerfile text
+          printf 'FROM care-variant:base\nARG ADDITIONAL_PLUGS\nENV ADDITIONAL_PLUGS=$ADDITIONAL_PLUGS\n' \
+            | docker build -t "$IMAGE" --build-arg ADDITIONAL_PLUGS="$PLUGS" \
+                --label "dev.rithviknishad.mayfly.sources=$SOURCES" \
+                --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" -
+          docker push "$IMAGE"
+          echo "Built $IMAGE: $VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+  care_fe:
+    needs: plan
+    if: needs.plan.outputs.care_fe != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        v: ${{ fromJSON(needs.plan.outputs.care_fe) }}
+    env:
+      V: ${{ toJSON(matrix.v) }}
+      IMAGE: ghcr.io/rithviknishad/mayfly-care-fe:variant-${{ matrix.v.variant }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve refs
+        id: r
+        run: python3 images/resolve.py care_fe >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Skip if nothing moved
+        id: skip
+        env:
+          SOURCES: ${{ steps.r.outputs.sources }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          have=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' 2>/dev/null \
+            | jq -r '(.config.Labels // .["linux/amd64"].config.Labels // {})["dev.rithviknishad.mayfly.sources"] // ""') || have=""
+          if [ "$have" = "$SOURCES" ] && [ "$FORCE" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE is current: $SOURCES" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.skip.outputs.skip != 'true'
+        with:
+          repository: ${{ matrix.v.repo }}
+          ref: ${{ steps.r.outputs.sha }}
+          path: care_fe
+      - name: Build and push
+        if: steps.skip.outputs.skip != 'true'
+        env:
+          PLUGS: ${{ steps.r.outputs.plugs }}
+          VERSION: ${{ steps.r.outputs.version }}
+          SOURCES: ${{ steps.r.outputs.sources }}
+          COMPONENTS: ${{ matrix.v.registered_components }}
+        run: |
+          # Empty API URL: runtime config supplies each instance's origin.
+          printf 'REACT_CARE_API_URL=\nREACT_MFE_REGISTERED_COMPONENTS=%s\n' "$COMPONENTS" > care_fe/.env.local
+          docker build -t care-fe-variant:0 care_fe
+          n=0
+          for row in $(echo "$PLUGS" | jq -c '.[]'); do
+            docker build -f images/care-fe-plug.Dockerfile -t "care-fe-variant:$((n + 1))" \
+              --build-arg BASE="care-fe-variant:$n" \
+              --build-arg PLUG_REPO="$(echo "$row" | jq -r .repo)" \
+              --build-arg PLUG_SHA="$(echo "$row" | jq -r .sha)" \
+              --build-arg PLUG_NAME="$(echo "$row" | jq -r .name)" images
+            n=$((n + 1))
+          done
+          printf 'FROM care-fe-variant:%s\n' "$n" \
+            | docker build -t "$IMAGE" \
+                --label "dev.rithviknishad.mayfly.sources=$SOURCES" \
+                --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" -
+          docker push "$IMAGE"
+          echo "Built $IMAGE: $VERSION" >> "$GITHUB_STEP_SUMMARY"

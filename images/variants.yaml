@@ -1,0 +1,35 @@
+# Image variants: CARE images with plugs baked in, for template profiles
+# that need more than stock care / care_fe (templates/care/profiles/*.yaml
+# name them). .github/workflows/variants.yml builds each one daily and on
+# every change to this file:
+#
+#   ghcr.io/rithviknishad/mayfly-care:variant-<name>      care + backend plugs
+#   ghcr.io/rithviknishad/mayfly-care-fe:variant-<name>   care_fe + MFE plugs
+#
+# Refs are resolved to commit SHAs at build time, so the daily build picks
+# up new commits on a branch, and a variant nothing moved in is skipped.
+#
+# care.plugs become care's ADDITIONAL_PLUGS (pip-installed from git).
+# care_fe.plugs are module-federation remotes built for /plugs/<name>/ and
+# served by the SPA's own nginx, so the instance needs no extra pod and the
+# plug_config URL can be relative (see MAYFLY_PLUG_CONFIGS in the profile).
+
+# Passkey (WebAuthn) sign-in: profiles/passkeys.yaml.
+passkeys:
+  care:
+    repo: ohcnetwork/care
+    ref: develop
+    plugs:
+      - name: care_passkeys
+        repo: jesbinjoseph/care_passkeys
+        ref: main
+  care_fe:
+    repo: ohcnetwork/care_fe
+    ref: develop
+    # The plug overrides Login, which only works if care_fe was built with it
+    # in this list (build-time; runtime config can't add it).
+    registered_components: Login
+    plugs:
+      - name: care_passkeys_fe
+        repo: jesbinjoseph/care_passkeys_fe
+        ref: main

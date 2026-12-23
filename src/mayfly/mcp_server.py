@@ -95,7 +95,7 @@ def build(ctx: Context) -> FastMCP:
           owner + name returns the existing live instance instead of a new one.
         profile: for CARE, "playwright" (default: SPA + API + fixtures),
           "playwright-backend" (API only, for a local care_fe checkout),
-          "demo" or "empty".
+          "demo", "empty", or "passkeys" (passkey sign-in plugs baked in).
         ttl: e.g. "1h". Default 2h. The server sets the maximum (an error
           names it). Ask for days only when people will keep using the
           instance; extend later if needed.

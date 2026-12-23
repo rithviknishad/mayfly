@@ -128,11 +128,30 @@ templates/<name>/
   base/                kustomize base; Jobs labelled
                        mayfly.rithviknishad.dev/step or .../action run later
   components/<c>/      kustomize Components a caller can switch on
-  profiles/<p>.yaml    components + params + env presets
+  profiles/<p>.yaml    components + params + env + image presets
 ```
 
 `templates/hello` is the minimal example (one whoami container). Add a
 directory, push, and the new image serves it.
+
+### Image variants: CARE with plugs
+
+care only installs plugs at build time, and care_fe registers overridable
+components at build time too, so a profile that needs a plug names an
+**image variant**. `images/variants.yaml` lists them; the `image variants`
+workflow builds each one daily and on every change to that file, as
+`ghcr.io/rithviknishad/mayfly-care:variant-<name>` (care + backend plugs,
+`ADDITIONAL_PLUGS` carried into the runtime image) and
+`ghcr.io/rithviknishad/mayfly-care-fe:variant-<name>` (care_fe + its MFE
+plugs at `/plugs/<name>/`, served by the SPA's own nginx). Refs are
+resolved to SHAs, stamped on the image, and an unchanged variant isn't
+rebuilt, so its golden database stays warm.
+
+The profile then sets `images:` (used when the caller names none) and,
+for MFEs, `MAYFLY_PLUG_CONFIGS` in its backend env: the `migrate` step
+writes those `plug_config` rows, so they land in the golden. Their URLs
+must be relative, since a golden serves instances on other hosts.
+`templates/care/profiles/passkeys.yaml` is the example.
 
 ## Develop
 

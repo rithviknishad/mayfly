@@ -35,7 +35,7 @@
   <label class="fld">
     <span class="lbl">{{ s.title or slot }}</span>
     <input type="text" name="image.{{ slot }}" class="mono" autocomplete="off" placeholder="{{ (s.refs|list)[0] if s.refs else s.default }}" value="{{ fields.form.get('image.' ~ slot, '') }}">
-    <span class="hint">A ref with a published image{% if s.refs %} ({{ s.refs|join(', ') }}){% endif %}, or a full image reference. Empty uses <code>{{ s.default }}</code>.{% if s.when and s.when.not_component %} Not used with {{ s.when.not_component }}.{% endif %}</span>
+    <span class="hint">A ref with a published image{% if s.refs %} ({{ s.refs|join(', ') }}){% endif %}, or a full image reference. Empty uses <code>{{ (fields.profile.images.get(slot) if fields.profile else None) or s.default }}</code>.{% if s.when and s.when.not_component %} Not used with {{ s.when.not_component }}.{% endif %}</span>
   </label>
   {% endfor %}
 </div>

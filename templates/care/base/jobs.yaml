@@ -44,6 +44,20 @@ spec:
               python manage.py migrate --noinput
               python manage.py sync_permissions_roles
               python manage.py sync_valueset
+              # Plug configs a profile asks for: a JSON list of {slug, meta}
+              # (profiles/passkeys.yaml). Written here, so they land in the
+              # golden and every clone and reset has them. Their URLs must be
+              # relative: a golden is shared by instances on other hosts.
+              if [ -n "${MAYFLY_PLUG_CONFIGS:-}" ]; then
+                python manage.py shell -c "$(cat <<'PY'
+              import json, os
+              from care.users.models import PlugConfig
+              for p in json.loads(os.environ["MAYFLY_PLUG_CONFIGS"]):
+                  PlugConfig.objects.update_or_create(slug=p["slug"], defaults={"meta": p["meta"]})
+                  print("plug_config:", p["slug"])
+              PY
+              )"
+              fi
           envFrom:
             - configMapRef: { name: care-backend-env }
             - secretRef: { name: care-secret }

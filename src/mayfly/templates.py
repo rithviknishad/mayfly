@@ -6,7 +6,7 @@ A template is a directory:
       template.yaml        what the engine needs to know (this module's models)
       base/                kustomize base; Jobs here run as pipeline steps or actions
       components/<c>/      kustomize Components a caller can switch on
-      profiles/<p>.yaml    named presets: components + params + env
+      profiles/<p>.yaml    named presets: components + params + env + images
 
 Jobs are rendered with everything else, so kustomize rewrites their
 namespace, images and ConfigMap names, but they are applied only when a
@@ -151,6 +151,10 @@ class Profile(BaseModel):
     components: list[str] = Field(default_factory=list)
     params: dict[str, Any] = Field(default_factory=dict)
     env: dict[str, dict[str, str]] = Field(default_factory=dict)
+    # Image slot -> ref or full image reference, used when the caller names
+    # none for that slot. Lets a profile ship a plug-carrying image variant
+    # (images/variants.yaml) that its env and plug configs depend on.
+    images: dict[str, str] = Field(default_factory=dict)
     ttl: str | None = None
 
 
@@ -211,6 +215,7 @@ class Template(BaseModel):
                     "description": p.description,
                     "components": p.components,
                     "params": p.params,
+                    "images": p.images,
                     "ttl": p.ttl,
                 }
                 for n, p in sorted(self._profiles.items())
@@ -242,6 +247,9 @@ def load_template(path: Path) -> Template:
             unknown = set(p.components) - set(tpl.components)
             if unknown:
                 raise ValueError(f"{tpl.name}/{p.name}: unknown components {sorted(unknown)}")
+            unknown = set(p.images) - set(tpl.images)
+            if unknown:
+                raise ValueError(f"{tpl.name}/{p.name}: unknown image slots {sorted(unknown)}")
             tpl._profiles[p.name] = p
     if tpl.default_profile and tpl.default_profile not in tpl._profiles:
         raise ValueError(f"{tpl.name}: default_profile {tpl.default_profile} not found")

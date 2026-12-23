@@ -339,6 +339,7 @@ class Mayfly:
     async def _create(self, req: CreateRequest, actor: Actor, ev) -> Instance:
         tpl = self.catalog.get(req.template)
         comps, params, ttl, env = self._plan(req, tpl)
+        profile = tpl.profile(req.profile)
         owner = (req.owner or actor.id).strip()[:120]
         ev.owner = owner
         name_slug = hosts.slugify(req.name)[:40].strip("-")
@@ -377,7 +378,7 @@ class Mayfly:
             for slot_name, slot in tpl.images.items():
                 if slot.when and not slot.when.holds(set(comps)):
                     continue
-                ref = images.choose(slot_name, slot, req.images.get(slot_name))
+                ref = images.choose(slot_name, slot, req.images.get(slot_name) or profile.images.get(slot_name))
                 images.check_allowed(ref, self.cfg.image_allowlist)
                 name, digest = await self.resolver.pin(ref)
                 pinned[slot_name] = (name, digest)

@@ -565,3 +565,45 @@ async def test_destroying_what_isnt_there_is_recorded(recorder):
         await core.destroy("mf-care-gone-0000", Actor(kind="token", name="bootstrap", via="api"))
     (ev,) = recorder.events
     assert (ev.action, ev.instance, ev.ok, ev.via) == ("destroy", "mf-care-gone-0000", False, "api")
+
+
+# --- profiles with images and plug configs ------------------------------------------
+
+
+def test_passkeys_profile_pins_variant_images_and_plug_configs():
+    import json
+
+    tpl = CAT.get("care")
+    p = tpl.profile("passkeys")
+    assert p.images == {
+        "backend": "ghcr.io/rithviknishad/mayfly-care:variant-passkeys",
+        "frontend": "ghcr.io/rithviknishad/mayfly-care-fe:variant-passkeys",
+    }
+    assert tpl.summary()["profiles"]["passkeys"]["images"] == p.images
+    r = _render("passkeys")
+    cm = next(o for o in r.objects if o["kind"] == "ConfigMap" and o["metadata"]["name"].startswith("care-backend-env"))
+    assert cm["data"]["PASSKEY_RP_ID"] == "mf-care-test-abcd.rithviknishad.dev"
+    assert cm["data"]["PASSKEY_ALLOWED_ORIGINS"] == "https://mf-care-test-abcd.rithviknishad.dev"
+    plugs = json.loads(cm["data"]["MAYFLY_PLUG_CONFIGS"])
+    assert plugs[0]["slug"] == "care_passkeys_fe" and plugs[0]["meta"]["url"].startswith("/")  # relative: goldens are shared
+    migrate = r.steps["migrate"]["spec"]["template"]["spec"]["containers"][0]["command"][-1]
+    assert "MAYFLY_PLUG_CONFIGS" in migrate and "PlugConfig.objects.update_or_create" in migrate
+
+
+def test_passkeys_golden_is_shared_across_hosts():
+    base = _key("passkeys")
+    assert _key("passkeys", host="mf-care-other-wxyz") == base  # {{host}} counts before substitution
+    assert base != _key("demo")  # the plug config is in the data
+
+
+def test_profile_images_must_name_real_slots(tmp_path):
+    import shutil
+
+    from mayfly.templates import load_template
+
+    src = CAT.get("care").dir
+    dst = tmp_path / "care"
+    shutil.copytree(src, dst)
+    (dst / "profiles" / "bad.yaml").write_text("images: {nope: ghcr.io/ohcnetwork/care:latest}\n")
+    with pytest.raises(ValueError, match="unknown image slots"):
+        load_template(dst)
